@@ -147,7 +147,8 @@ assert(not success, 'Creating a struct with pointer succeeded.')
 success = pcall(function() world2:new_struct('Arrays', '{ char CanIHazArrays[10]; }') end)
 assert(not success, 'Creating a struct with array succeeded.')
 
--- TODO: Test creating a struct with no members. Currently, Flecs crashes in that case.
+assert(not pcall(function() world:new_struct('EmptyStruct', '{}') end))
+assert(not world:lookup('EmptyStruct'))
 
 success = pcall(function()
   world:new_struct('With Spaces', '{ int i; }\t\t')
@@ -241,4 +242,194 @@ for i = 1, 10 do
   print(name .. ' has translation and velocity')
 end
 
-print 'All tests passed successfully!'
+print 'Functional tests passed successfully!'
+
+-- These tests receive only ecs and selected basic Lua functions. In particular,
+-- the probe environment has no ffi, require, debug, io, os, or environment access.
+local function security_tests(ecs)
+  local world = ecs.init()
+
+  -- Fixed vulnerabilities: these are regressions and must fail the test run if
+  -- a native pointer/reference/array escapes from info() or stats() again.
+  local info = world:info()
+  assert(type(info) == 'table' and type(info.cmd) == 'table')
+  assert(info.name_prefix == nil or type(info.name_prefix) == 'string')
+  assert(getmetatable(info) == false)
+  assert(not pcall(function() return info + 1 end))
+  local original_time_scale = info.time_scale
+  info.time_scale = 123
+  assert(world:info().time_scale == original_time_scale)
+  local original_add_count = info.cmd.add_count
+  info.cmd.add_count = -1
+  assert(world:info().cmd.add_count == original_add_count)
+  assert(tostring(info):find('Last component id:', 1, true))
+
+  local stats = world:stats()
+  assert(type(stats) == 'table' and getmetatable(stats) == false)
+  local success, message = pcall(function() stats.update(world) end)
+  assert(not success and message:find('Invalid stats object.', 1, true))
+
+  assert(not stats:update())
+  assert(type(stats) == 'table' and getmetatable(stats) == false)
+
+  local groups, metrics = 0, 0
+  local function check_samples(samples)
+    assert(type(samples) == 'table')
+    for i = 0, 59 do assert(type(samples[i]) == 'number') end
+    assert(samples[-1] == nil and samples[60] == nil)
+    assert(not pcall(function() return samples + 0 end))
+  end
+  local function check_gauge(gauge)
+    assert(type(gauge) == 'table')
+    check_samples(gauge.avg)
+    check_samples(gauge.min)
+    check_samples(gauge.max)
+  end
+  for _, values in pairs(stats) do
+    if type(values) == 'table' then
+      groups = groups + 1
+      for _, metric in pairs(values) do
+        metrics = metrics + 1
+        check_gauge(metric.gauge)
+        check_gauge(metric.counter.rate)
+        check_samples(metric.counter.value)
+        assert(metric.gauge == metric.counter.rate)
+      end
+    end
+  end
+  assert(groups == 9 and metrics == 61)
+  local sample = stats.entities.count.gauge.avg
+  sample[0] = 123
+  sample[60] = 456 -- Ordinary Lua table entry; no native memory access.
+  assert(stats.entities.count.counter.rate.avg[0] == 123)
+  assert(stats.entities.count.gauge.min[0] ~= 456)
+  assert(world:stats().entities.count.gauge.avg[60] == nil)
+  assert(tostring(stats):find('Entities count:', 1, true))
+
+  local function rejects(fn, message)
+    local ok, err = pcall(fn)
+    assert(not ok, 'Unsafe operation succeeded')
+    assert(tostring(err):find(message, 1, true), 'Unexpected rejection: ' .. tostring(err))
+  end
+
+  -- Descriptor objects must be rejected before invoking attacker code, before
+  -- registering a component, and before giving a declaration to LuaJIT.
+  for _, declaration in pairs({'{ const char *ptr; }', '{ ecs_os_proc_t callback; }'}) do
+    local calls = 0
+    local description = {
+      match = function() calls = calls + 1; return nil end,
+      gsub = function()
+        calls = calls + 1
+        if calls == 1 then return '{ u64 ptr; }' end
+        return declaration
+      end,
+    }
+    rejects(function() world:new_struct('ReviewDescriptor', description) end, 'Expected a struct descriptor string.')
+    assert(calls == 0 and world:lookup('ReviewDescriptor') == nil)
+  end
+  local name_called = false
+  rejects(function()
+    world:new_struct({match = function() name_called = true; return true end}, '{ u8 a; }')
+  end, 'Expected a C identifier string.')
+  assert(not name_called)
+
+  world:set_alias(assert(world:lookup_symbol('string')), 'ecs_string_t')
+  rejects(function() world:new_struct('ReviewStringAlias', '{ ecs_string_t text; }') end, 'Unsupported struct field type: ecs_string_t')
+  assert(world:lookup('ReviewStringAlias') == nil)
+
+  -- Literal type names cannot bypass the grammar using references, nested
+  -- pointer-bearing structs, attributes, private fields, or extra declarations.
+  local invalid_descriptions = {
+    '{}', '{ }', '{ u64 a; u8 a; }', '{ char *ptr; }', '{ u64 &ref; }',
+    '{ u8 array[1]; }', '{ ecs_os_proc_t callback; }', '{ EcsStruct nested; }',
+    '{ uintptr_t ptr; }', '{ string text; }', '{ uptr ptr; }', '{ iptr ptr; }',
+    '{ u8 a:1; }', '{ u8 a __attribute__((aligned(16))); }',
+    '{ u8 a; ECS_PRIVATE u64 b; }', '{ u8 a; }; typedef uint64_t ReviewInjected;',
+    '{ u8 a; } trailing', '{ u8 a; }\0', '{ u8 a }', '{ { u8 a; } nested; }',
+    '{ u8 float; }',
+  }
+  for _, description in pairs(invalid_descriptions) do
+    assert(not pcall(function() world:new_struct('ReviewInvalid', description) end))
+    assert(world:lookup('ReviewInvalid') == nil)
+  end
+  local too_many = '{'
+  for i = 1, 33 do too_many = too_many .. 'u8 f' .. i .. ';' end
+  rejects(function() world:new_struct('ReviewTooMany', too_many .. '}') end, 'Too many struct fields.')
+  local maximum = '{'
+  for i = 1, 32 do
+    maximum = maximum .. 'u8 f' .. i .. ';'
+  end
+  local max_component = world:new_struct('ReviewMaximum', maximum .. '}')
+  local max_entity = world:new()
+  world:set(max_entity, max_component, {f1 = 1, f32 = 32})
+  local max_value = world:get(max_entity, max_component)
+  assert(max_value.f1 == 1 and max_value.f32 == 32 and max_value.f16 == 0)
+
+  -- Aliasing a supported type spelling to string must not affect its layout.
+  world:set_alias(assert(world:lookup_symbol('string')), 'uint8_t')
+  local component = world:new_struct('ReviewRawBytes', '{ uint8_t a; u8 b; u8 c; u8 d; }')
+  local entity = world:new()
+  world:set(entity, component, {65, 66, 67, 68})
+  local function unchanged()
+    local copy = world:get(entity, component)
+    assert(copy.a == 65 and copy.b == 66 and copy.c == 67 and copy.d == 68)
+  end
+  unchanged()
+
+  local wrong_type = world:new_struct('ReviewWrongType', '{ u32 value; }')
+  local other = world:new()
+  world:set(other, wrong_type, {value = 123})
+  local unrelated = world:get(other, wrong_type) -- Same byte size; safe source.
+  for _, value in pairs({'ABCD', true, 1, entity, unrelated, function() end}) do
+    rejects(function()
+      world:set(entity, component, value)
+    end, 'Expected a table initializer or a value of the exact component type.')
+    unchanged()
+  end
+
+  local copy = world:get(entity, component)
+  copy.a = 70
+  world:set(entity, component, copy)
+  assert(world:get(entity, component).a == 70)
+  world:singleton_set(component, {1, 2, 3, 4})
+  rejects(function()
+    world:singleton_set(component, 'ABCD')
+  end, 'Expected a table initializer or a value of the exact component type.')
+  assert(world:singleton_get(component).a == 1)
+
+  -- Primitive field names are identifiers, not type tokens to substitute.
+  local names = world:new_struct('ReviewFieldNames', '{ u8 u64; i32 uint8_t; }')
+  local named = world:new()
+  world:set(named, names, { u64 = 7, uint8_t = 8 })
+  local named_value = world:get(named, names)
+  assert(named_value.u64 == 7 and named_value.uint8_t == 8)
+  print('Security regression tests passed')
+end
+
+setfenv(security_tests, {
+  assert = assert,
+  pcall = pcall,
+  type = type,
+  tostring = tostring,
+  print = print,
+  getmetatable = getmetatable,
+  pairs = pairs,
+})
+security_tests(ecs)
+
+-- Trusted test fixtures: even compatible struct pointers and arrays must not
+-- pass the exact-value check. These buffers are live and fully sized, so a
+-- regression cannot cause a short-source read while running this test.
+do
+  local ffi = require 'ffi'
+  local particle = entities[1]
+  local copy = world:get(particle, translation)
+  local struct = ffi.typeof(copy)
+  local pointer = ffi.cast(ffi.typeof('$*', struct), copy)
+  local array = ffi.new(ffi.typeof('$[1]', struct), {copy})
+  for _, source in ipairs({pointer, array}) do
+    local ok, err = pcall(function() world:set(particle, translation, source) end)
+    assert(not ok and tostring(err):find('exact component type', 1, true))
+  end
+end
+print 'All functional and security regression tests passed successfully!'

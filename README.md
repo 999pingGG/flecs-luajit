@@ -6,8 +6,17 @@
 aim is to implement at least all the basic Flecs' features that allow making a game. Unsafer operations are not
 implemented yet. Based on [https://github.com/flecs-hub/flecs-lua/]()
 
+A fair attempt is made at making this library safe to expose to untrusted/sandboxed code; for example, for enabling
+third-party mods in a game that uses this. **But I can't give any kind of security guarantee** because this stuff is
+hella hard. I am auditing only for memory bugs: prevent exposing pointer arithmetic to client code, dangling pointers,
+double-frees, that sorta thing. I am not aiming to prevent client code getting into an infinite loop or allocating 999
+TB of RAM. If a mod freezes the game, either you or the OS force-close it. If it freezes the entire computer, you reset
+the computer. Then you delete the mod and carry on. But I'm seeking and destroying vulnerabilities that allow running
+nefarious code or stealing your cat pics.
+
 ## How to build and run the tests
 
+- I only test this stuff with the latest git HEAD of Flecs and LuaJIT at the time of this repo's commit! (for now?)
 - Do a standard CMake build. This will automagically run `tools/preprocess.sh or tools/preprocess.ps1` having the project root as the
 current working directory every time the Lua source or the Flecs header change. The script generates the FFI cdefs for
 Flecs from `vendor/flecs/flecs.h`, appends `src/ecs.lua` and generates the final Lua file, ready to use, in
@@ -20,7 +29,7 @@ found at `luajit/src` after the build to this project's directory `vendor/luajit
 `lualib.h` and `lauxlib.h` to `vendor/luajit/include/luajit-2.1`. Blame W*ndows for not having a standard way to
 install development libraries.
 - When running the test program, make sure the `distr/ecs.lua` and `src/tests.lua` files are available in the current
-working directory. CMake takes care of this automatically (copies the files to the binary directory).
+working directory. CMake takes care of this automagically (copies the files to the binary directory).
 
 ## Embedding into another app
 
@@ -31,6 +40,16 @@ which *nix compilers do by default. For W\*ndows, you need to comment out the se
 important to define `FLECS_SOFT_ASSERT` to make Flecs do some checks and allow for recoverable errors, specially if you
 run third-party code, like game mods! Finally, just run `ecs.lua` however you want. It returns the entire module as a
 table.
+
+`world:new_struct(name, description)` accepts nonempty descriptors such as `{ float x; float y; u64 owner; }`,
+with up to 32 scalar fields. Supported types are `bool`, `char`, `byte`, `u8/u16/u32/u64`, `i8/i16/i32/i64`, `f32/f64`,
+`ecs_entity_t`, and `ecs_id_t`. The equivalent fixed-width C integer names (for example, `int32_t`, etc.),
+`int`, `float`, and `double` are also accepted. Pointers, arrays, nested types, callbacks, and arbitrary C syntax are
+rejected. Type aliases in the world do not change the interpretation of these descriptors.
+
+`world:set()` and `world:singleton_set()` accept a table initializer or an exact component value returned by `get()`.
+Raw byte strings, pointers, arrays, and values of other component types are rejected. `info()` and `stats()` return
+independent Lua table snapshots; stats sample tables retain zero-based indices.
 
 ## Configuration
 

@@ -4786,15 +4786,14 @@ local ffi = require 'ffi'
 local buffer = require 'string.buffer'
 local table = table
 
-local ecs_world_info_t = ffi.typeof 'ecs_world_info_t'
 local ecs_world_stats_t = ffi.typeof 'ecs_world_stats_t'
 local ecs_metric_t = ffi.typeof 'ecs_metric_t'
 local uint32_t = ffi.typeof 'uint32_t'
 local uint64_t = ffi.typeof 'uint64_t'
 local uint64_t_vla = ffi.typeof 'uint64_t[?]'
-local EcsType = ffi.typeof 'EcsType'
 local ecs_entity_desc_t = ffi.typeof 'ecs_entity_desc_t'
 local ecs_array_desc_t = ffi.typeof 'ecs_array_desc_t'
+local ecs_struct_desc_t = ffi.typeof 'ecs_struct_desc_t'
 
 local function is_entity(entity)
   return type(entity) == 'cdata' and ffi.typeof(entity) == uint64_t
@@ -4884,29 +4883,26 @@ local function init_scope(world, id)
   end
 end
 
-local forbidden_struct_patterns = {
-  { pattern = '%*', error_message = 'No pointers allowed.' },
-  { pattern = '[%[%]]', error_message = 'No arrays allowed.' },
-  { pattern = '%f[%w_]uptr%f[^%w_]', error_message = 'No pointers allowed.' },
-  { pattern = '%f[%w_]iptr%f[^%w_]', error_message = 'No pointers allowed.' },
-  { pattern = '%f[%w_]string%f[^%w_]', error_message = 'No strings allowed (yet?).' },
+-- Only these scalar types may cross the sandbox boundary. In particular, do
+-- not resolve user-provided type names through the world's editable aliases.
+local scalar_types = {
+  bool         = { c = 'bool',          id = ffi.C.FLECS_IDecs_bool_tID_   },
+  char         = { c = 'char',          id = ffi.C.FLECS_IDecs_char_tID_   },
+  byte         = { c = 'unsigned char', id = ffi.C.FLECS_IDecs_byte_tID_   },
+  u8           = { c = 'uint8_t',       id = ffi.C.FLECS_IDecs_u8_tID_     },
+  u16          = { c = 'uint16_t',      id = ffi.C.FLECS_IDecs_u16_tID_    },
+  u32          = { c = 'uint32_t',      id = ffi.C.FLECS_IDecs_u32_tID_    },
+  u64          = { c = 'uint64_t',      id = ffi.C.FLECS_IDecs_u64_tID_    },
+  i8           = { c = 'int8_t',        id = ffi.C.FLECS_IDecs_i8_tID_     },
+  i16          = { c = 'int16_t',       id = ffi.C.FLECS_IDecs_i16_tID_    },
+  i32          = { c = 'int32_t',       id = ffi.C.FLECS_IDecs_i32_tID_    },
+  i64          = { c = 'int64_t',       id = ffi.C.FLECS_IDecs_i64_tID_    },
+  f32          = { c = 'float',         id = ffi.C.FLECS_IDecs_f32_tID_    },
+  f64          = { c = 'double',        id = ffi.C.FLECS_IDecs_f64_tID_    },
+  ecs_entity_t = { c = 'ecs_entity_t',  id = ffi.C.FLECS_IDecs_entity_tID_ },
+  ecs_id_t     = { c = 'ecs_id_t',      id = ffi.C.FLECS_IDecs_id_tID_     },
 }
-
-local c_type_map = {
-  byte = 'unsigned char',
-  u8 = 'uint8_t',
-  u16 = 'uint16_t',
-  u32 = 'uint32_t',
-  u64 = 'uint64_t',
-  i8 = 'int8_t',
-  i16 = 'int16_t',
-  i32 = 'int32_t',
-  i64 = 'int64_t',
-  f32 = 'float',
-  f64 = 'double',
-}
-
-local flecs_type_map = {
+local scalar_aliases = {
   uint8_t = 'u8',
   uint16_t = 'u16',
   uint32_t = 'u32',
@@ -4921,52 +4917,524 @@ local flecs_type_map = {
 }
 
 local function check_c_identifier(identifier)
+  if type(identifier) ~= 'string' then
+    error('Expected a C identifier string.', 3)
+  end
   if not identifier:match '^%a[%a_%d]*$' then
     error('Not a valid C identifier: "' .. identifier .. '"', 3)
   end
 end
 
-local function filter_unsafe_constructs(s)
-  for i = 1, #forbidden_struct_patterns do
-    local pattern = forbidden_struct_patterns[i]
-    if s:match(pattern.pattern) then
-      error(pattern.error_message, 4)
+const MAX_STRUCT_MEMBERS = ffi.sizeof(ecs_struct_desc_t().members) / ffi.sizeof('ecs_member_t')
+
+local function parse_struct(description)
+  if type(description) ~= 'string' then
+    error('Expected a struct descriptor string.', 3)
+  end
+
+  local body = description:match('^%s*{(.*)}%s*$')
+  if not body then
+    error('Expected a struct descriptor of the form { type field; ... }.', 3)
+  end
+
+  local fields, declarations, names = {}, {}, {}
+  local pos = 1
+  while not body:sub(pos):match('^%s*$') do
+    local first, last, type_name, name = body:find('%s*([A-Za-z_][A-Za-z_0-9]*)%s+([A-Za-z_][A-Za-z_0-9]*)%s*;', pos)
+    if first ~= pos then
+      error('Invalid struct field: only scalar declarations are allowed.', 3)
     end
+    local scalar = scalar_types[scalar_aliases[type_name] or type_name]
+    if not scalar then
+      error('Unsupported struct field type: ' .. type_name, 3)
+    end
+    if names[name] then
+      error('Duplicate struct field: ' .. name, 3)
+    end
+    if #fields == MAX_STRUCT_MEMBERS then
+      error('Too many struct fields.', 3)
+    end
+    names[name] = true
+    fields[#fields + 1] = { name = name, scalar = scalar }
+    declarations[#declarations + 1] = scalar.c .. ' ' .. name .. ';'
+    pos = last + 1
+  end
+  if #fields == 0 then
+    error('A struct must have at least one field.', 3)
+  end
+
+  -- Compile just an anonymous type from validated tokens. No declarations or
+  -- user-selected typedef names are added to LuaJIT's global C namespace.
+  local struct = ffi.typeof('struct { ' .. table.concat(declarations, ' ') .. ' }')
+  return fields, struct
+end
+
+const worlds = setmetatable({}, { __mode = 'k' })
+
+local function check_component_layout(world, component, ctype)
+  local info = ffi.C.ecs_get_type_info(world, component)
+  if info == nil or info.size ~= ctype.size or info.alignment ~= ctype.alignment then
+    error('Component native layout does not match its Lua type.', 3)
   end
 end
 
-local function substitute_types(input, type_map)
-  -- Replace types only when they are full words (surrounded by non-word boundaries).
-  return input:gsub("(%f[%w_])(%a[%w_]*)(%f[^%w_])", function(prefix, word, suffix)
-    local replacement = type_map[word] or word
-    return prefix .. replacement .. suffix
-  end)
+const world_info_mt = {
+  __tostring = function (self)
+    local buf = buffer.new()
+
+    buf:put 'Last component id: '
+    buf:put(self.last_component_id)
+    buf:put '\nDelta time raw: '
+    buf:put(self.delta_time_raw)
+    buf:put '\nDelta time: '
+    buf:put(self.delta_time)
+    buf:put '\nTime scale: '
+    buf:put(self.time_scale)
+    buf:put '\nTarget fps: '
+    buf:put(self.target_fps)
+    buf:put '\nFrame time total: '
+    buf:put(self.frame_time_total)
+    buf:put '\nSystem time total: '
+    buf:put(self.system_time_total)
+    buf:put '\nEmit time total: '
+    buf:put(self.emit_time_total)
+    buf:put '\nMerge time total: '
+    buf:put(self.merge_time_total)
+    buf:put '\nRematch time total: '
+    buf:put(self.rematch_time_total)
+    buf:put '\nWorld time total: '
+    buf:put(self.world_time_total)
+    buf:put '\nWorld time total raw: '
+    buf:put(self.world_time_total_raw)
+    buf:put '\nFrame count total: '
+    buf:put(self.frame_count_total)
+    buf:put '\nMerge count total: '
+    buf:put(self.merge_count_total)
+    buf:put '\nEval comp monitors total: '
+    buf:put(self.eval_comp_monitors_total)
+    buf:put '\nRematch count total: '
+    buf:put(self.rematch_count_total)
+    buf:put '\nId create total: '
+    buf:put(self.id_create_total)
+    buf:put '\nId delete total: '
+    buf:put(self.id_delete_total)
+    buf:put '\nTable create total: '
+    buf:put(self.table_create_total)
+    buf:put '\nTable delete total: '
+    buf:put(self.table_delete_total)
+    buf:put '\nPipeline build count total: '
+    buf:put(self.pipeline_build_count_total)
+    buf:put '\nSystems ran total: '
+    buf:put(self.systems_ran_total)
+    buf:put '\nObservers ran total: '
+    buf:put(self.observers_ran_total)
+    buf:put '\nQueries ran total: '
+    buf:put(self.queries_ran_total)
+    buf:put '\nTag id count: '
+    buf:put(self.tag_id_count)
+    buf:put '\nComponent id count: '
+    buf:put(self.component_id_count)
+    buf:put '\nPair id count: '
+    buf:put(self.pair_id_count)
+    buf:put '\nTable count: '
+    buf:put(self.table_count)
+    buf:put('\nCreation time:')
+    buf:put(self.creation_time)
+    buf:put '\nCommand add count: '
+    buf:put(self.cmd.add_count)
+    buf:put '\nCommand remove count: '
+    buf:put(self.cmd.remove_count)
+    buf:put '\nCommand delete count: '
+    buf:put(self.cmd.delete_count)
+    buf:put '\nCommand clear count: '
+    buf:put(self.cmd.clear_count)
+    buf:put '\nCommand set count: '
+    buf:put(self.cmd.set_count)
+    buf:put '\nCommand ensure count: '
+    buf:put(self.cmd.ensure_count)
+    buf:put '\nCommand modified count: '
+    buf:put(self.cmd.modified_count)
+    buf:put '\nCommand discard count: '
+    buf:put(self.cmd.discard_count)
+    buf:put '\nCommand event count: '
+    buf:put(self.cmd.event_count)
+    buf:put '\nCommand other count: '
+    buf:put(self.cmd.other_count)
+    buf:put '\nCommand batched entity count: '
+    buf:put(self.cmd.batched_entity_count)
+    buf:put '\nCommand batched command count: '
+    buf:put(self.cmd.batched_command_count)
+    buf:put '\nName prefix: '
+    if self.name_prefix == nil then
+      buf:put '(null)'
+    else
+      buf:put(self.name_prefix)
+    end
+
+    return buf:get()
+  end,
+  __metatable = false,
+}
+
+-- Keep native pointers, references, and arrays behind the API boundary.
+-- Explicit field lists prevent a future pointer field from leaking by default.
+const world_info_fields = {
+  'last_component_id',
+  'delta_time_raw',
+  'delta_time',
+  'time_scale',
+  'target_fps',
+  'frame_time_total',
+  'system_time_total',
+  'emit_time_total',
+  'merge_time_total',
+  'rematch_time_total',
+  'world_time_total',
+  'world_time_total_raw',
+  'frame_count_total',
+  'merge_count_total',
+  'eval_comp_monitors_total',
+  'rematch_count_total',
+  'id_create_total',
+  'id_delete_total',
+  'table_create_total',
+  'table_delete_total',
+  'pipeline_build_count_total',
+  'systems_ran_total',
+  'observers_ran_total',
+  'queries_ran_total',
+  'tag_id_count',
+  'component_id_count',
+  'pair_id_count',
+  'table_count',
+  'creation_time',
+}
+const world_command_fields = {
+  'add_count',
+  'remove_count',
+  'delete_count',
+  'clear_count',
+  'set_count',
+  'ensure_count',
+  'modified_count',
+  'discard_count',
+  'event_count',
+  'other_count',
+  'batched_entity_count',
+  'batched_command_count',
+}
+const world_stats_fields = {
+  entities = {
+    'count',
+    'not_alive_count',
+  },
+  components = {
+    'tag_count',
+    'component_count',
+    'pair_count',
+    'type_count',
+    'create_count',
+    'delete_count',
+  },
+  tables = {
+    'count',
+    'empty_count',
+    'create_count',
+    'delete_count',
+  },
+  queries = {
+    'query_count',
+    'observer_count',
+    'system_count',
+  },
+  commands = {
+    'add_count',
+    'remove_count',
+    'delete_count',
+    'clear_count',
+    'set_count',
+    'ensure_count',
+    'modified_count',
+    'other_count',
+    'discard_count',
+    'batched_entity_count',
+    'batched_count',
+  },
+  frame = {
+    'frame_count',
+    'merge_count',
+    'rematch_count',
+    'pipeline_build_count',
+    'systems_ran',
+    'observers_ran',
+    'event_emit_count',
+  },
+  performance = {
+    'world_time_raw',
+    'world_time',
+    'frame_time',
+    'system_time',
+    'emit_time',
+    'merge_time',
+    'rematch_time',
+    'fps',
+    'delta_time',
+  },
+  memory = {
+    'alloc_count',
+    'realloc_count',
+    'free_count',
+    'outstanding_alloc_count',
+    'block_alloc_count',
+    'block_free_count',
+    'block_outstanding_alloc_count',
+    'stack_alloc_count',
+    'stack_free_count',
+    'stack_outstanding_alloc_count',
+  },
+  http = {
+    'request_received_count',
+    'request_invalid_count',
+    'request_handled_ok_count',
+    'request_handled_error_count',
+    'request_not_handled_count',
+    'request_preflight_count',
+    'send_ok_count',
+    'send_error_count',
+    'busy_count',
+  },
+}
+
+-- Try to ensure stuff doesn't silently break or at least don't introduce a memory bug with a Flecs update.
+assert(ffi.sizeof(ecs_metric_t().counter.value) == 480, 'The size of ecs_counter_t changed, please update the code!')
+-- A single value of the counter is currently a double (size 8).
+const ECS_STAT_WINDOW = 480 / 8
+
+local function copy_fields(source, fields)
+  local result = {}
+  for i = 1, #fields do
+    local field = fields[i]
+    result[field] = source[field]
+  end
+  return result
 end
 
-local function generate_definitions(description)
-  filter_unsafe_constructs(description)
-
-  local flecs_definition = substitute_types(description, flecs_type_map)
-  local c_definition = substitute_types(description, c_type_map)
-
-  return flecs_definition, c_definition
+local function copy_samples(source)
+  local result = {}
+  for i = 0, ECS_STAT_WINDOW - 1 do
+    result[i] = source[i]
+  end
+  return result
 end
 
-local c_identifier_sequence = 0
-local worlds = {}
+local function copy_gauge(source)
+  return {
+    avg = copy_samples(source.avg),
+    min = copy_samples(source.min),
+    max = copy_samples(source.max),
+  }
+end
 
+local function copy_stats(source, destination)
+  for group, fields in pairs(world_stats_fields) do
+    local metrics = destination[group] or {}
+    for i = 1, #fields do
+      local field = fields[i]
+      local metric = source[group][field]
+      local gauge = copy_gauge(metric.gauge)
+      metrics[field] = {
+        gauge = gauge,
+        counter = {
+          rate = gauge,
+          value = copy_samples(metric.counter.value),
+        },
+      }
+    end
+    destination[group] = metrics
+  end
+  return destination
+end
+
+const stats = setmetatable({}, { __mode = 'k' })
+
+const world_stats_mt = {
+  __index = {
+    update = function (self)
+      local stats_data = stats[self]
+      if not stats_data then
+        error('Invalid stats object.', 2)
+      end
+
+      local raw_struct = stats_data.raw
+      local world = stats_data.world
+
+      ffi.C.ecs_world_stats_get(world, raw_struct)
+      stats_data.t = raw_struct.t
+      copy_stats(raw_struct, self)
+    end,
+  },
+  __tostring = function (self)
+    local stats_data = stats[self]
+    if not stats_data then
+      error('Invalid stats object.', 2)
+    end
+    local t = stats_data.t
+
+    local buf = buffer.new()
+
+    buf:put 'Entities count:'
+    buf:put(self.entities.count.counter.value[t])
+    buf:put '\nEntities not alive count:'
+    buf:put(self.entities.not_alive_count.counter.value[t])
+    buf:put '\nComponents tag count:'
+    buf:put(self.components.tag_count.counter.value[t])
+    buf:put '\nComponents component count:'
+    buf:put(self.components.component_count.counter.value[t])
+    buf:put '\nComponents pair count:'
+    buf:put(self.components.pair_count.counter.value[t])
+    buf:put '\nComponents type count:'
+    buf:put(self.components.type_count.counter.value[t])
+    buf:put '\nComponents create count:'
+    buf:put(self.components.create_count.counter.value[t])
+    buf:put '\nComponents delete count:'
+    buf:put(self.components.delete_count.counter.value[t])
+    buf:put '\nTables count:'
+    buf:put(self.tables.count.counter.value[t])
+    buf:put '\nTables empty count:'
+    buf:put(self.tables.empty_count.counter.value[t])
+    buf:put '\nTables create count:'
+    buf:put(self.tables.create_count.counter.value[t])
+    buf:put '\nTables delete count:'
+    buf:put(self.tables.delete_count.counter.value[t])
+    buf:put '\nQueries query count:'
+    buf:put(self.queries.query_count.counter.value[t])
+    buf:put '\nQueries observer count:'
+    buf:put(self.queries.observer_count.counter.value[t])
+    buf:put '\nQueries system count:'
+    buf:put(self.queries.system_count.counter.value[t])
+    buf:put '\nCommands add count:'
+    buf:put(self.commands.add_count.counter.value[t])
+    buf:put '\nCommands remove count:'
+    buf:put(self.commands.remove_count.counter.value[t])
+    buf:put '\nCommands delete count:'
+    buf:put(self.commands.delete_count.counter.value[t])
+    buf:put '\nCommands clear count:'
+    buf:put(self.commands.clear_count.counter.value[t])
+    buf:put '\nCommands set count:'
+    buf:put(self.commands.set_count.counter.value[t])
+    buf:put '\nCommands ensure count:'
+    buf:put(self.commands.ensure_count.counter.value[t])
+    buf:put '\nCommands modified count:'
+    buf:put(self.commands.modified_count.counter.value[t])
+    buf:put '\nCommands other count:'
+    buf:put(self.commands.other_count.counter.value[t])
+    buf:put '\nCommands discard count:'
+    buf:put(self.commands.discard_count.counter.value[t])
+    buf:put '\nCommands batched entity count:'
+    buf:put(self.commands.batched_entity_count.counter.value[t])
+    buf:put '\nCommands batched count:'
+    buf:put(self.commands.batched_count.counter.value[t])
+    buf:put '\nFrame frame count:'
+    buf:put(self.frame.frame_count.counter.value[t])
+    buf:put '\nFrame merge count:'
+    buf:put(self.frame.merge_count.counter.value[t])
+    buf:put '\nFrame rematch count:'
+    buf:put(self.frame.rematch_count.counter.value[t])
+    buf:put '\nFrame pipeline build count:'
+    buf:put(self.frame.pipeline_build_count.counter.value[t])
+    buf:put '\nFrame systems ran:'
+    buf:put(self.frame.systems_ran.counter.value[t])
+    buf:put '\nFrame observers ran:'
+    buf:put(self.frame.observers_ran.counter.value[t])
+    buf:put '\nFrame event emit count:'
+    buf:put(self.frame.event_emit_count.counter.value[t])
+    buf:put '\nPerformance world time raw:'
+    buf:put(self.performance.world_time_raw.counter.value[t])
+    buf:put '\nPerformance world time:'
+    buf:put(self.performance.world_time.counter.value[t])
+    buf:put '\nPerformance frame time:'
+    buf:put(self.performance.frame_time.counter.value[t])
+    buf:put '\nPerformance system time:'
+    buf:put(self.performance.system_time.counter.value[t])
+    buf:put '\nPerformance emit time:'
+    buf:put(self.performance.emit_time.counter.value[t])
+    buf:put '\nPerformance merge time:'
+    buf:put(self.performance.merge_time.counter.value[t])
+    buf:put '\nPerformance rematch time:'
+    buf:put(self.performance.rematch_time.counter.value[t])
+    buf:put '\nPerformance fps:'
+    buf:put(self.performance.fps.counter.value[t])
+    buf:put '\nPerformance delta time:'
+    buf:put(self.performance.delta_time.counter.value[t])
+    buf:put '\nMemory alloc count:'
+    buf:put(self.memory.alloc_count.counter.value[t])
+    buf:put '\nMemory realloc count:'
+    buf:put(self.memory.realloc_count.counter.value[t])
+    buf:put '\nMemory free count:'
+    buf:put(self.memory.free_count.counter.value[t])
+    buf:put '\nMemory outstanding alloc count:'
+    buf:put(self.memory.outstanding_alloc_count.counter.value[t])
+    buf:put '\nMemory block alloc count:'
+    buf:put(self.memory.block_alloc_count.counter.value[t])
+    buf:put '\nMemory block free count:'
+    buf:put(self.memory.block_free_count.counter.value[t])
+    buf:put '\nMemory block outstanding alloc count:'
+    buf:put(self.memory.block_outstanding_alloc_count.counter.value[t])
+    buf:put '\nMemory stack alloc count:'
+    buf:put(self.memory.stack_alloc_count.counter.value[t])
+    buf:put '\nMemory stack free count:'
+    buf:put(self.memory.stack_free_count.counter.value[t])
+    buf:put '\nMemory stack outstanding alloc count:'
+    buf:put(self.memory.stack_outstanding_alloc_count.counter.value[t])
+    buf:put '\nHTTP request received count:'
+    buf:put(self.http.request_received_count.counter.value[t])
+    buf:put '\nHTTP request invalid count:'
+    buf:put(self.http.request_invalid_count.counter.value[t])
+    buf:put '\nHTTP request handled ok count:'
+    buf:put(self.http.request_handled_ok_count.counter.value[t])
+    buf:put '\nHTTP request handled error count:'
+    buf:put(self.http.request_handled_error_count.counter.value[t])
+    buf:put '\nHTTP request not handled count:'
+    buf:put(self.http.request_not_handled_count.counter.value[t])
+    buf:put '\nHTTP request preflight count:'
+    buf:put(self.http.request_preflight_count.counter.value[t])
+    buf:put '\nHTTP send ok count:'
+    buf:put(self.http.send_ok_count.counter.value[t])
+    buf:put '\nHTTP send error count:'
+    buf:put(self.http.send_error_count.counter.value[t])
+    buf:put '\nHTTP busy count:'
+    buf:put(self.http.busy_count.counter.value[t])
+
+    return buf:get()
+  end,
+  __metatable = false,
+}
+
+-- TODO: Is exposing a raw ecs_world_t* secure?? Arithmetic is not allowed since it's an incomplete type tho.
 ffi.metatype('ecs_world_t', {
   __index = {
     is_fini = function (self)
       return ffi.C.ecs_is_fini(self)
     end,
     info = function (self)
-      return ffi.C.ecs_get_world_info(self)
+      local info = ffi.C.ecs_get_world_info(self)
+      local result = copy_fields(info, world_info_fields)
+      result.cmd = copy_fields(info.cmd, world_command_fields)
+      if info.name_prefix ~= nil then
+        result.name_prefix = ffi.string(info.name_prefix)
+      end
+      return setmetatable(result, world_info_mt)
     end,
     stats = function (self)
-      local stats = ecs_world_stats_t()
-      ffi.C.ecs_world_stats_get(self, stats)
-      return stats
+      local new_stats = ecs_world_stats_t()
+      ffi.C.ecs_world_stats_get(self, new_stats)
+      local result = copy_stats(new_stats, {})
+      stats[result] = {
+        raw = new_stats,
+        world = self,
+        t = new_stats.t,
+      }
+      return setmetatable(result, world_stats_mt)
     end,
     dim = function (self, entity_count)
       ffi.C.ecs_dim(self, entity_count)
@@ -5284,26 +5752,48 @@ ffi.metatype('ecs_world_t', {
         error('Component already exists.', 2)
       end
 
-      local flecs_definition, c_definition = generate_definitions(description)
+      local fields, struct = parse_struct(description)
+      local ctype = {
+        struct = struct,
+        const_ptr = ffi.typeof('const $*', struct),
+        size = ffi.sizeof(struct),
+        alignment = ffi.alignof(struct),
+      }
+      local descriptor = ecs_struct_desc_t()
+      for i = 1, #fields do
+        local field = fields[i]
+        descriptor.members[i - 1].name = field.name
+        descriptor.members[i - 1].type = field.scalar.id
+      end
 
       local component = ffi.C.ecs_entity_init(self, ecs_entity_desc_t({ use_low_id = true }))
       if component == 0 then
         return
       end
       ffi.C.ecs_set_name(self, component, name)
-      if ffi.C.ecs_meta_from_desc(self, component, ffi.C.EcsStructType, flecs_definition) ~= 0 then
-        error('Invalid descriptor.', 2)
-      end
-
-      ffi.C.ecs_set_id(self, component, ffi.C.FLECS_IDEcsTypeID_, ffi.sizeof(EcsType), EcsType({ kind = ffi.C.EcsStructType }))
-
-      local path = ffi.C.ecs_get_path_w_sep(self, 0, component, '_', nil)
-      local c_identifier = ffi.string(path) .. '_' .. c_identifier_sequence
-      c_identifier_sequence = c_identifier_sequence + 1
-      ffi.C.ecs_os_api.free_(path)
-
+      descriptor.entity = component
       local success, error_message = pcall(function()
-        ffi.cdef('typedef struct ' .. c_identifier .. c_definition .. c_identifier)
+        if ffi.C.ecs_struct_init(self, descriptor) == 0 then
+          error('Invalid descriptor.')
+        end
+        check_component_layout(self, component, ctype)
+        local data = ffi.C.ecs_get_id(self, component, ffi.C.FLECS_IDEcsStructID_)
+        if data == nil then
+          error('Missing native struct layout.')
+        end
+        local members = ffi.cast('const EcsStruct*', data).members
+        if members.count ~= #fields then
+          error('Component field count does not match its Lua type.')
+        end
+        local native_fields = ffi.cast('const ecs_member_t*', members.array)
+        for i = 1, #fields do
+          local field = fields[i]
+          local native = native_fields[i - 1]
+          if native.type ~= field.scalar.id or native.count ~= 0 or
+            native.offset ~= ffi.offsetof(struct, field.name) then
+            error('Component field layout does not match its Lua type.')
+          end
+        end
       end)
       if not success then
         ffi.C.ecs_delete(self, component)
@@ -5312,19 +5802,18 @@ ffi.metatype('ecs_world_t', {
       local component_ctypes = worlds[self].component_ctypes
       -- In LuaJIT, uint64_t is boxed in a cdata object. And every time you make a new uint64_t by any means,
       -- you get a different cdata object, which counts as a different table index!
-      -- Therefore, the quick, easy and correct workaround is to convert the component ID to string
-      -- and use that instead.
+      -- Therefore, the quick, easy and correct (tho maybe not performant) workaround is
+      -- to convert the component ID to string and use that instead.
       -- https://luajit.org/ext_ffi_semantics.html#cdata_key
-      component_ctypes[tostring(component)] = {
-        struct = ffi.typeof(c_identifier),
-        ptr = ffi.typeof(c_identifier .. '*'),
-        const_ptr = ffi.typeof('const ' .. c_identifier .. '*'),
-        size = ffi.sizeof(c_identifier),
-      }
+      component_ctypes[tostring(component)] = ctype
 
-      ffi.metatype(c_identifier, {
+      ffi.metatype(struct, {
         __tostring = function (this)
+          check_component_layout(self, component, ctype)
           local ptr = ffi.C.ecs_ptr_to_expr(self, component, this)
+          if ptr == nil then
+            error('Component serialization failed.', 2)
+          end
           local result = ffi.string(ptr)
           ffi.C.ecs_os_api.free_(ptr)
           return result
@@ -5385,16 +5874,16 @@ ffi.metatype('ecs_world_t', {
     -- Client code should have no access to pointers, references, or arrays.
     -- And, since we're returning a copy here, there's no need for a get_mut function.
     get = function (self, entity, component)
-      local data = ffi.C.ecs_get_id(self, entity, component)
-      if data == nil then
-        return
-      end
-
       local ctype = worlds[self].component_ctypes[tostring(component)]
       if not ctype then
         error('Component ' .. self:name(component, true) .. " does not exist or it's missing serialization data.", 2)
       end
 
+      check_component_layout(self, component, ctype)
+      local data = ffi.C.ecs_get_id(self, entity, component)
+      if data == nil then
+        return
+      end
       return ctype.struct(ffi.cast(ctype.const_ptr, data)[0])
     end,
     -- TODO: Get ref.
@@ -5407,7 +5896,14 @@ ffi.metatype('ecs_world_t', {
         error('Component ' .. self:name(component, true) .. " does not exist or it's missing serialization data.", 2)
       end
 
-      ffi.C.ecs_set_id(self, entity, component, ctype.size, type(value) == 'table' and ctype.struct(value) or value)
+      if type(value) == 'table' then
+        value = ctype.struct(value)
+      elseif type(value) ~= 'cdata' or ffi.typeof(value) ~= ctype.struct then
+        error('Expected a table initializer or a value of the exact component type.', 2)
+      end
+      -- Check after constructing the initializer, before reading its bytes.
+      check_component_layout(self, component, ctype)
+      ffi.C.ecs_set_id(self, entity, component, ctype.size, value)
     end,
     singleton_add = function (self, component)
       self:add(component, component)
@@ -5428,240 +5924,6 @@ ffi.metatype('ecs_world_t', {
   __tostring = function (self)
     return string.format('Flecs world 0x%x', ffi.cast(uint64_t, self))
   end,
-  __metatable = nil,
-})
-
-ffi.metatype(ecs_world_info_t, {
-  __tostring = function (self)
-    local buf = buffer.new()
-
-    buf:put 'Last component id: '
-    buf:put(self.last_component_id)
-    buf:put '\nDelta time raw: '
-    buf:put(self.delta_time_raw)
-    buf:put '\nDelta time: '
-    buf:put(self.delta_time)
-    buf:put '\nTime scale: '
-    buf:put(self.time_scale)
-    buf:put '\nTarget fps: '
-    buf:put(self.target_fps)
-    buf:put '\nFrame time total: '
-    buf:put(self.frame_time_total)
-    buf:put '\nSystem time total: '
-    buf:put(self.system_time_total)
-    buf:put '\nEmit time total: '
-    buf:put(self.emit_time_total)
-    buf:put '\nMerge time total: '
-    buf:put(self.merge_time_total)
-    buf:put '\nRematch time total: '
-    buf:put(self.rematch_time_total)
-    buf:put '\nWorld time total: '
-    buf:put(self.world_time_total)
-    buf:put '\nWorld time total raw: '
-    buf:put(self.world_time_total_raw)
-    buf:put '\nFrame count total: '
-    buf:put(self.frame_count_total)
-    buf:put '\nMerge count total: '
-    buf:put(self.merge_count_total)
-    buf:put '\nEval comp monitors total: '
-    buf:put(self.eval_comp_monitors_total)
-    buf:put '\nRematch count total: '
-    buf:put(self.rematch_count_total)
-    buf:put '\nId create total: '
-    buf:put(self.id_create_total)
-    buf:put '\nId delete total: '
-    buf:put(self.id_delete_total)
-    buf:put '\nTable create total: '
-    buf:put(self.table_create_total)
-    buf:put '\nTable delete total: '
-    buf:put(self.table_delete_total)
-    buf:put '\nPipeline build count total: '
-    buf:put(self.pipeline_build_count_total)
-    buf:put '\nSystems ran total: '
-    buf:put(self.systems_ran_total)
-    buf:put '\nObservers ran total: '
-    buf:put(self.observers_ran_total)
-    buf:put '\nQueries ran total: '
-    buf:put(self.queries_ran_total)
-    buf:put '\nTag id count: '
-    buf:put(self.tag_id_count)
-    buf:put '\nComponent id count: '
-    buf:put(self.component_id_count)
-    buf:put '\nPair id count: '
-    buf:put(self.pair_id_count)
-    buf:put '\nTable count: '
-    buf:put(self.table_count)
-    buf:put('\nCreation time:')
-    buf:put(self.creation_time)
-    buf:put '\nCommand add count: '
-    buf:put(self.cmd.add_count)
-    buf:put '\nCommand remove count: '
-    buf:put(self.cmd.remove_count)
-    buf:put '\nCommand delete count: '
-    buf:put(self.cmd.delete_count)
-    buf:put '\nCommand clear count: '
-    buf:put(self.cmd.clear_count)
-    buf:put '\nCommand set count: '
-    buf:put(self.cmd.set_count)
-    buf:put '\nCommand ensure count: '
-    buf:put(self.cmd.ensure_count)
-    buf:put '\nCommand modified count: '
-    buf:put(self.cmd.modified_count)
-    buf:put '\nCommand discard count: '
-    buf:put(self.cmd.discard_count)
-    buf:put '\nCommand event count: '
-    buf:put(self.cmd.event_count)
-    buf:put '\nCommand other count: '
-    buf:put(self.cmd.other_count)
-    buf:put '\nCommand batched entity count: '
-    buf:put(self.cmd.batched_entity_count)
-    buf:put '\nCommand batched command count: '
-    buf:put(self.cmd.batched_command_count)
-    buf:put '\nName prefix: '
-    if self.name_prefix == nil then
-      buf:put '(null)'
-    else
-      buf:put(ffi.string(self.name_prefix))
-    end
-
-    return buf:get()
-  end,
-  __metatable = nil,
-})
-
-ffi.metatype(ecs_world_stats_t, {
-  __tostring = function (self)
-    local buf = buffer.new()
-
-    buf:put 'Entities count:'
-    buf:put(self.entities.count.counter.value[self.t])
-    buf:put '\nEntities not alive count:'
-    buf:put(self.entities.not_alive_count.counter.value[self.t])
-    buf:put '\nComponents tag count:'
-    buf:put(self.components.tag_count.counter.value[self.t])
-    buf:put '\nComponents component count:'
-    buf:put(self.components.component_count.counter.value[self.t])
-    buf:put '\nComponents pair count:'
-    buf:put(self.components.pair_count.counter.value[self.t])
-    buf:put '\nComponents type count:'
-    buf:put(self.components.type_count.counter.value[self.t])
-    buf:put '\nComponents create count:'
-    buf:put(self.components.create_count.counter.value[self.t])
-    buf:put '\nComponents delete count:'
-    buf:put(self.components.delete_count.counter.value[self.t])
-    buf:put '\nTables count:'
-    buf:put(self.tables.count.counter.value[self.t])
-    buf:put '\nTables empty count:'
-    buf:put(self.tables.empty_count.counter.value[self.t])
-    buf:put '\nTables create count:'
-    buf:put(self.tables.create_count.counter.value[self.t])
-    buf:put '\nTables delete count:'
-    buf:put(self.tables.delete_count.counter.value[self.t])
-    buf:put '\nQueries query count:'
-    buf:put(self.queries.query_count.counter.value[self.t])
-    buf:put '\nQueries observer count:'
-    buf:put(self.queries.observer_count.counter.value[self.t])
-    buf:put '\nQueries system count:'
-    buf:put(self.queries.system_count.counter.value[self.t])
-    buf:put '\nCommands add count:'
-    buf:put(self.commands.add_count.counter.value[self.t])
-    buf:put '\nCommands remove count:'
-    buf:put(self.commands.remove_count.counter.value[self.t])
-    buf:put '\nCommands delete count:'
-    buf:put(self.commands.delete_count.counter.value[self.t])
-    buf:put '\nCommands clear count:'
-    buf:put(self.commands.clear_count.counter.value[self.t])
-    buf:put '\nCommands set count:'
-    buf:put(self.commands.set_count.counter.value[self.t])
-    buf:put '\nCommands ensure count:'
-    buf:put(self.commands.ensure_count.counter.value[self.t])
-    buf:put '\nCommands modified count:'
-    buf:put(self.commands.modified_count.counter.value[self.t])
-    buf:put '\nCommands other count:'
-    buf:put(self.commands.other_count.counter.value[self.t])
-    buf:put '\nCommands discard count:'
-    buf:put(self.commands.discard_count.counter.value[self.t])
-    buf:put '\nCommands batched entity count:'
-    buf:put(self.commands.batched_entity_count.counter.value[self.t])
-    buf:put '\nCommands batched count:'
-    buf:put(self.commands.batched_count.counter.value[self.t])
-    buf:put '\nFrame frame count:'
-    buf:put(self.frame.frame_count.counter.value[self.t])
-    buf:put '\nFrame merge count:'
-    buf:put(self.frame.merge_count.counter.value[self.t])
-    buf:put '\nFrame rematch count:'
-    buf:put(self.frame.rematch_count.counter.value[self.t])
-    buf:put '\nFrame pipeline build count:'
-    buf:put(self.frame.pipeline_build_count.counter.value[self.t])
-    buf:put '\nFrame systems ran:'
-    buf:put(self.frame.systems_ran.counter.value[self.t])
-    buf:put '\nFrame observers ran:'
-    buf:put(self.frame.observers_ran.counter.value[self.t])
-    buf:put '\nFrame event emit count:'
-    buf:put(self.frame.event_emit_count.counter.value[self.t])
-    buf:put '\nPerformance world time raw:'
-    buf:put(self.performance.world_time_raw.counter.value[self.t])
-    buf:put '\nPerformance world time:'
-    buf:put(self.performance.world_time.counter.value[self.t])
-    buf:put '\nPerformance frame time:'
-    buf:put(self.performance.frame_time.counter.value[self.t])
-    buf:put '\nPerformance system time:'
-    buf:put(self.performance.system_time.counter.value[self.t])
-    buf:put '\nPerformance emit time:'
-    buf:put(self.performance.emit_time.counter.value[self.t])
-    buf:put '\nPerformance merge time:'
-    buf:put(self.performance.merge_time.counter.value[self.t])
-    buf:put '\nPerformance rematch time:'
-    buf:put(self.performance.rematch_time.counter.value[self.t])
-    buf:put '\nPerformance fps:'
-    buf:put(self.performance.fps.counter.value[self.t])
-    buf:put '\nPerformance delta time:'
-    buf:put(self.performance.delta_time.counter.value[self.t])
-    buf:put '\nMemory alloc count:'
-    buf:put(self.memory.alloc_count.counter.value[self.t])
-    buf:put '\nMemory realloc count:'
-    buf:put(self.memory.realloc_count.counter.value[self.t])
-    buf:put '\nMemory free count:'
-    buf:put(self.memory.free_count.counter.value[self.t])
-    buf:put '\nMemory outstanding alloc count:'
-    buf:put(self.memory.outstanding_alloc_count.counter.value[self.t])
-    buf:put '\nMemory block alloc count:'
-    buf:put(self.memory.block_alloc_count.counter.value[self.t])
-    buf:put '\nMemory block free count:'
-    buf:put(self.memory.block_free_count.counter.value[self.t])
-    buf:put '\nMemory block outstanding alloc count:'
-    buf:put(self.memory.block_outstanding_alloc_count.counter.value[self.t])
-    buf:put '\nMemory stack alloc count:'
-    buf:put(self.memory.stack_alloc_count.counter.value[self.t])
-    buf:put '\nMemory stack free count:'
-    buf:put(self.memory.stack_free_count.counter.value[self.t])
-    buf:put '\nMemory stack outstanding alloc count:'
-    buf:put(self.memory.stack_outstanding_alloc_count.counter.value[self.t])
-    buf:put '\nHTTP request received count:'
-    buf:put(self.http.request_received_count.counter.value[self.t])
-    buf:put '\nHTTP request invalid count:'
-    buf:put(self.http.request_invalid_count.counter.value[self.t])
-    buf:put '\nHTTP request handled ok count:'
-    buf:put(self.http.request_handled_ok_count.counter.value[self.t])
-    buf:put '\nHTTP request handled error count:'
-    buf:put(self.http.request_handled_error_count.counter.value[self.t])
-    buf:put '\nHTTP request not handled count:'
-    buf:put(self.http.request_not_handled_count.counter.value[self.t])
-    buf:put '\nHTTP request preflight count:'
-    buf:put(self.http.request_preflight_count.counter.value[self.t])
-    buf:put '\nHTTP send ok count:'
-    buf:put(self.http.send_ok_count.counter.value[self.t])
-    buf:put '\nHTTP send error count:'
-    buf:put(self.http.send_error_count.counter.value[self.t])
-    buf:put '\nHTTP busy count:'
-    buf:put(self.http.busy_count.counter.value[self.t])
-
-    return buf:get()
-  end,
-  __metatable = nil,
-})
-
-ffi.metatype(ecs_metric_t, {
   __metatable = nil,
 })
 
