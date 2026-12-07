@@ -73,6 +73,18 @@ assert(world:lookup 'tagname' == tag, 'world:lookup() failed for tag.')
 
 print 'World:new_tag() success'
 
+do
+  local child = world:new()
+  local parent = world:new()
+  local pair = world.pair(tag, parent)
+  assert(world.is_pair(pair) and world:pair_target(pair) == parent, 'Pair target did not round-trip.')
+
+  world:add_child_of(child, parent)
+  assert(world:parent(child) == parent, 'ChildOf did not encode the expected parent.')
+  world:remove_child_of(child, parent)
+  assert(world:parent(child) == 0, 'ChildOf removal failed.')
+end
+
 assert(world:new_enum('New Enum', '{ Element1, Element2, Element3 }'), 'Failed to create enum.')
 print 'World:new_enum() success'
 

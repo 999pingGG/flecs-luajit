@@ -24,7 +24,7 @@ const function ecs_entity_t_hi(value)
 end
 
 const function ecs_entity_t_comb(lo, hi)
-  return ffi.cast(uint64_t, hi) << 32 + ffi.cast(uint32_t, lo)
+  return (ffi.cast(uint64_t, hi) << 32) + ffi.cast(uint32_t, lo)
 end
 
 const function ecs_pair(rel, tgt)
