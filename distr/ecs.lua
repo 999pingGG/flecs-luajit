@@ -4976,7 +4976,8 @@ const worlds = setmetatable({}, { __mode = 'k' })
 
 local function check_component_layout(world, component, ctype)
   local info = ffi.C.ecs_get_type_info(world, component)
-  if info == nil or info.size ~= ctype.size or info.alignment ~= ctype.alignment then
+  -- Flecs component records are indexed without generation bits.
+  if info == nil or info.component ~= component or info.size ~= ctype.size or info.alignment ~= ctype.alignment then
     error('Component native layout does not match its Lua type.', 3)
   end
 end
@@ -5878,14 +5879,14 @@ ffi.metatype('ecs_world_t', {
     -- And, since we're returning a copy here, there's no need for a get_mut function.
     get = function (self, entity, component)
       local ctype = worlds[self].component_ctypes[tostring(component)]
-      if not ctype then
-        error('Component ' .. self:name(component, true) .. " does not exist or it's missing serialization data.", 2)
+      if not ctype or not ffi.C.ecs_is_alive(self, entity) then
+        return nil
       end
 
       check_component_layout(self, component, ctype)
       local data = ffi.C.ecs_get_id(self, entity, component)
       if data == nil then
-        return
+        return nil
       end
       return ctype.struct(ffi.cast(ctype.const_ptr, data)[0])
     end,

@@ -121,6 +121,7 @@ world:new_prefab('Base Entity', 'Translation')
 print 'World:new_prefab() success'
 
 entity = world:new()
+assert(world:get(entity, translation) == nil, 'An absent Lua-defined component should return nil.')
 world:set(entity, translation, { 1, 2, 3 })
 local t = world:get(entity, translation)
 assert(t.x == 1 and t.y == 2 and t.z == 3, 'Setting a component failed.')
@@ -136,6 +137,24 @@ t.y = 117
 world:set(entity, translation, t)
 t = world:get(entity, translation)
 assert(t.x == 1 and t.y == 117 and t.z == 3, 'Setting a component failed.')
+
+do
+  local native_component = assert(world:lookup_symbol('u32'))
+  assert(world:get(entity, native_component) == nil, 'An absent native component should return nil.')
+  world:add(entity, native_component)
+  assert(world:has(entity, native_component), 'Expected the native component to be present.')
+  assert(world:get(entity, native_component) == nil, 'A component without a Lua binding should return nil.')
+  world:remove(entity, native_component)
+
+  world:add(entity, tag)
+  assert(world:get(entity, tag) == nil, 'A tag has no component data.')
+  world:remove(entity, tag)
+
+  local deleted = world:new()
+  world:set(deleted, translation, { 1, 2, 3 })
+  world:delete(deleted)
+  assert(world:get(deleted, translation) == nil, 'A deleted entity should return nil.')
+end
 
 print 'World:get() success'
 
