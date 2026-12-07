@@ -1,4 +1,3 @@
-local bit = require 'bit'
 local ffi = require 'ffi'
 local buffer = require 'string.buffer'
 local table = table
@@ -12,89 +11,93 @@ local ecs_entity_desc_t = ffi.typeof 'ecs_entity_desc_t'
 local ecs_array_desc_t = ffi.typeof 'ecs_array_desc_t'
 local ecs_struct_desc_t = ffi.typeof 'ecs_struct_desc_t'
 
-local function is_entity(entity)
+const function is_entity(entity)
   return type(entity) == 'cdata' and ffi.typeof(entity) == uint64_t
 end
 
-local function ecs_entity_t_lo(value)
+const function ecs_entity_t_lo(value)
   return ffi.cast(uint32_t, value)
 end
 
-local function ecs_entity_t_hi(value)
-  return ffi.rshift(ffi.cast(uint32_t, value), 32)
+const function ecs_entity_t_hi(value)
+  return ffi.cast(uint32_t, value >> 32)
 end
 
-local function ecs_entity_t_comb(lo, hi)
-  return bit.lshift(ffi.cast(uint64_t, hi), 32) + ffi.cast(uint32_t, lo)
+const function ecs_entity_t_comb(lo, hi)
+  return ffi.cast(uint64_t, hi) << 32 + ffi.cast(uint32_t, lo)
 end
 
-local function ecs_pair(pred, obj)
-  return bit.bor(ffi.C.ECS_PAIR, ecs_entity_t_comb(obj, pred))
+const function ecs_pair(rel, tgt)
+  return ffi.C.ECS_PAIR | ecs_entity_t_comb(tgt, rel)
 end
 
-local function ecs_add_pair(world, subject, first, second)
+const function ecs_add_pair(world, subject, first, second)
   ffi.C.ecs_add_id(world, subject, ecs_pair(first, second))
 end
 
-local function ecs_get_path(world, entity)
+const function ecs_get_path(world, entity)
   return ffi.C.ecs_get_path_w_sep(world, 0, entity, '.', nil)
 end
 
-local function ecs_has_pair(world, entity, first, second)
+const function ecs_has_pair(world, entity, first, second)
   return ffi.C.ecs_has_id(world, entity, ecs_pair(first, second))
 end
 
-local function ecs_remove_pair(world, subject, first, second)
+const function ecs_remove_pair(world, subject, first, second)
   ffi.C.ecs_remove_id(world, subject, ecs_pair(first, second))
 end
 
-local ECS_ID_FLAGS_MASK = bit.lshift(0xFFull, 60)
-local ECS_ENTITY_MASK = 0xFFFFFFFFull
-local ECS_GENERATION_MASK = bit.lshift(0xFFFFull, 32)
+const ECS_ID_FLAGS_MASK = 0xFFull << 60
+const ECS_ENTITY_MASK = 0xFFFFFFFFull
+const ECS_GENERATION_MASK = 0xFFFFull << 32
 
-local function ECS_GENERATION(e)
-  return bit.rshift(bit.band(e, ECS_GENERATION_MASK), 32)
+const function ECS_GENERATION(e)
+  return (e & ECS_GENERATION_MASK) >> 32
 end
 
-local function ECS_GENERATION_INC(e)
-  return bit.bor(bit.band(e, bit.bnot(ECS_GENERATION_MASK)), bit.lshift(bit.band(0xffff, ECS_GENERATION(e) + 1), 32))
+const function ECS_GENERATION_INC(e)
+  return (e & ~ECS_GENERATION_MASK) | ((0xFFFF & (ECS_GENERATION(e) + 1)) << 32)
 end
 
-local ECS_COMPONENT_MASK = bit.bnot(ECS_ID_FLAGS_MASK)
+const ECS_COMPONENT_MASK = ~ECS_ID_FLAGS_MASK
 
-local function ECS_HAS_ID_FLAG(e, flag)
-  return bit.band(e, flag) ~= 0
+const function ECS_HAS_ID_FLAG(e, flag)
+  return (e & flag) ~= 0
 end
 
-local function ECS_IS_PAIR(id)
-  return bit.band(id, ECS_ID_FLAGS_MASK) == ffi.C.ECS_PAIR
+const function ECS_IS_VALUE_PAIR(id)
+  return (id & ECS_ID_FLAGS_MASK) == ffi.C.ECS_VALUE_PAIR
 end
 
-local function ECS_PAIR_FIRST(e)
-  return ecs_entity_t_hi(bit.band(e, ECS_COMPONENT_MASK))
+const function ECS_IS_PAIR(id)
+  return (id & ECS_ID_FLAGS_MASK) == ffi.C.ECS_PAIR or ECS_IS_VALUE_PAIR(id)
 end
 
-local function ECS_PAIR_SECOND(e)
+const function ECS_PAIR_FIRST(e)
+  return ecs_entity_t_hi(e & ECS_COMPONENT_MASK)
+end
+
+const function ECS_PAIR_SECOND(e)
   return ecs_entity_t_lo(e)
 end
 
-local function ecs_pair_first(world, pair)
+const function ecs_pair_first(world, pair)
   return ffi.C.ecs_get_alive(world, ECS_PAIR_FIRST(pair))
 end
 
-local function ecs_pair_second(world, pair)
+const function ecs_pair_second(world, pair)
   return ffi.C.ecs_get_alive(world, ECS_PAIR_SECOND(pair))
 end
 
-local ecs_pair_relation = ecs_pair_first
-local ecs_pair_target = ecs_pair_second
+const ecs_pair_relation = ecs_pair_first
+const ecs_pair_target = ecs_pair_second
 
-local function ECS_HAS_RELATION(e, rel)
-  return ECS_HAS_ID_FLAG(e, ffi.C.ECS_PAIR) and ECS_PAIR_FIRST() ~= 0
+const function ECS_HAS_RELATION(e, rel)
+  return ECS_HAS_ID_FLAG(e, ffi.C.ECS_PAIR) and ECS_PAIR_FIRST(e) == rel
 end
 
-local function init_scope(world, id)
-  local scope = ffi.C.ecs_get_scope(world)
+const function init_scope(world, id)
+  const scope = ffi.C.ecs_get_scope(world)
   if scope ~= 0 then
     ecs_add_pair(world, id, ffi.C.EcsChildOf, scope)
   end
@@ -102,7 +105,7 @@ end
 
 -- Only these scalar types may cross the sandbox boundary. In particular, do
 -- not resolve user-provided type names through the world's editable aliases.
-local scalar_types = {
+const scalar_types = {
   bool         = { c = 'bool',          id = ffi.C.FLECS_IDecs_bool_tID_   },
   char         = { c = 'char',          id = ffi.C.FLECS_IDecs_char_tID_   },
   byte         = { c = 'unsigned char', id = ffi.C.FLECS_IDecs_byte_tID_   },
@@ -119,7 +122,7 @@ local scalar_types = {
   ecs_entity_t = { c = 'ecs_entity_t',  id = ffi.C.FLECS_IDecs_entity_tID_ },
   ecs_id_t     = { c = 'ecs_id_t',      id = ffi.C.FLECS_IDecs_id_tID_     },
 }
-local scalar_aliases = {
+const scalar_aliases = {
   uint8_t = 'u8',
   uint16_t = 'u16',
   uint32_t = 'u32',
@@ -133,7 +136,7 @@ local scalar_aliases = {
   int = 'i32',
 }
 
-local function check_c_identifier(identifier)
+const function check_c_identifier(identifier)
   if type(identifier) ~= 'string' then
     error('Expected a C identifier string.', 3)
   end
@@ -144,12 +147,12 @@ end
 
 const MAX_STRUCT_MEMBERS = ffi.sizeof(ecs_struct_desc_t().members) / ffi.sizeof('ecs_member_t')
 
-local function parse_struct(description)
+const function parse_struct(description)
   if type(description) ~= 'string' then
     error('Expected a struct descriptor string.', 3)
   end
 
-  local body = description:match('^%s*{(.*)}%s*$')
+  const body = description:match('^%s*{(.*)}%s*$')
   if not body then
     error('Expected a struct descriptor of the form { type field; ... }.', 3)
   end
@@ -908,7 +911,7 @@ ffi.metatype('ecs_world_t', {
       ecs_remove_pair(self, entity, ffi.C.EcsChildOf, parent)
     end,
     auto_override = function (self, entity, component)
-      ffi.C.ecs_add_id(self, entity, bit.bor(ffi.C.ECS_AUTO_OVERRIDE, component))
+      ffi.C.ecs_add_id(self, entity, ffi.C.ECS_AUTO_OVERRIDE | component)
     end,
     new_enum = function (self, name, description)
       if ffi.C.ecs_lookup(self, name) ~= 0 then
