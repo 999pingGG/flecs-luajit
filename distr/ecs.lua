@@ -260,7 +260,6 @@ typedef struct ecs_stack_page_t {
     void *data;
     struct ecs_stack_page_t *next;
     int16_t sp;
-    uint32_t id;
 } ecs_stack_page_t;
 typedef struct ecs_stack_cursor_t {
     struct ecs_stack_cursor_t *prev;
@@ -566,6 +565,12 @@ void (*ecs_os_api_cond_wait_t)(
     ecs_os_cond_t cond,
     ecs_os_mutex_t mutex);
 typedef
+bool (*ecs_os_api_cond_timedwait_t)(
+    ecs_os_cond_t cond,
+    ecs_os_mutex_t mutex,
+    int32_t sec,
+    int32_t nanosec);
+typedef
 void (*ecs_os_api_sleep_t)(
     int32_t sec,
     int32_t nanosec);
@@ -612,6 +617,18 @@ size_t (*ecs_os_api_fread_t)(
     size_t size,
     size_t count,
     void *file);
+typedef
+size_t (*ecs_os_api_fwrite_t)(
+    const void *ptr,
+    size_t size,
+    size_t count,
+    void *file);
+typedef
+int (*ecs_os_api_mkdir_t)(
+    const char *path);
+typedef
+int (*ecs_os_api_remove_t)(
+    const char *path);
 typedef void (*ecs_os_api_perf_trace_t)(
     const char *filename,
     size_t line,
@@ -642,6 +659,7 @@ typedef struct ecs_os_api_t {
     ecs_os_api_cond_signal_t cond_signal_;
     ecs_os_api_cond_broadcast_t cond_broadcast_;
     ecs_os_api_cond_wait_t cond_wait_;
+    ecs_os_api_cond_timedwait_t cond_timedwait_;
     ecs_os_api_sleep_t sleep_;
     ecs_os_api_now_t now_;
     ecs_os_api_get_time_t get_time_;
@@ -655,6 +673,10 @@ typedef struct ecs_os_api_t {
     ecs_os_api_fopen_t fopen_;
     ecs_os_api_fclose_t fclose_;
     ecs_os_api_fread_t fread_;
+    ecs_os_api_fwrite_t fwrite_;
+    ecs_os_api_mkdir_t mkdir_;
+    ecs_os_api_remove_t rmdir_;
+    ecs_os_api_remove_t remove_;
     ecs_os_api_perf_trace_t perf_trace_push_;
     ecs_os_api_perf_trace_t perf_trace_pop_;
     int32_t log_level_;
@@ -725,6 +747,7 @@ bool ecs_os_has_time(void);
 bool ecs_os_has_logging(void);
 bool ecs_os_has_dl(void);
 bool ecs_os_has_modules(void);
+bool ecs_os_has_dirs(void);
 typedef void (*ecs_run_action_t)(
     ecs_iter_t *it);
 typedef void (*ecs_iter_action_t)(
@@ -991,7 +1014,6 @@ typedef struct ecs_query_op_profile_t {
 } ecs_query_op_profile_t;
 typedef struct ecs_query_trivial_ctx_t {
     ecs_table_cache_iter_t it;
-    const ecs_table_record_t *tr;
     int32_t start_from;
     int32_t first_to_eval;
 } ecs_query_trivial_ctx_t;
@@ -1009,6 +1031,7 @@ typedef struct ecs_query_iter_t {
     ecs_query_cache_match_t *elem;
     int32_t cur, all_cur;
     bool iter_single_group;
+    ecs_component_record_t **cr_cache;
     ecs_query_trivial_ctx_t trivial;
 } ecs_query_iter_t;
 typedef struct ecs_iter_private_t {
@@ -1105,7 +1128,8 @@ char* flecs_chresc(
     char delimiter);
 const char* flecs_chrparse(
     const char *in,
-    char *out);
+    char *out,
+    int32_t *out_len);
 ecs_size_t flecs_stresc(
     char *out,
     ecs_size_t size,
@@ -1159,7 +1183,7 @@ void flecs_check_exclusive_world_access_write(
     const ecs_world_t *world);
 void flecs_check_exclusive_world_access_read(
     const ecs_world_t *world);
-bool flecs_commands_end(
+void flecs_commands_end(
     ecs_world_t *world,
     ecs_stage_t *stage);
 typedef struct ecs_hm_bucket_t {
@@ -1247,29 +1271,21 @@ typedef struct ecs_table_diff_t {
     ecs_flags32_t added_flags;
     ecs_flags32_t removed_flags;
 } ecs_table_diff_t;
-ecs_record_t* ecs_record_find(
+ ecs_record_t* flecs_entities_get(
     const ecs_world_t *world,
     ecs_entity_t entity);
-ecs_entity_t ecs_record_get_entity(
-    const ecs_record_t *record);
 void flecs_add_ids(
     ecs_world_t *world,
     ecs_entity_t entity,
     const ecs_id_t *ids,
     int32_t count);
-const void* ecs_record_get_id(
+ecs_entity_t flecs_entity_get_id(
+    const ecs_record_t *record);
+const void* flecs_entity_get(
     const ecs_world_t *world,
     const ecs_record_t *record,
-    ecs_id_t id);
-void* ecs_record_ensure_id(
-    ecs_world_t *world,
-    ecs_record_t *record,
-    ecs_id_t id);
-bool ecs_record_has_id(
-    ecs_world_t *world,
-    const ecs_record_t *record,
-    ecs_id_t id);
-void* ecs_record_get_by_column(
+    ecs_id_t component);
+void* flecs_entity_get_column(
     const ecs_record_t *record,
     int32_t column,
     size_t size);
@@ -1288,6 +1304,9 @@ const ecs_type_info_t* flecs_component_get_type_info(
     const ecs_component_record_t *cr);
 ecs_sparse_t* flecs_component_get_sparse(
     const ecs_component_record_t *cr);
+ecs_type_t flecs_component_get_targets(
+    const ecs_component_record_t *cr,
+    ecs_entity_t entity);
 ecs_component_record_t* flecs_component_dont_fragment_first(
     const ecs_world_t *world);
 ecs_component_record_t* flecs_component_dont_fragment_next(
@@ -1524,10 +1543,10 @@ typedef struct EcsParent {
     ecs_entity_t value;
 } EcsParent;
 typedef struct {
-    const char *child_name;
     ecs_table_t *table;
     uint32_t child;
     int32_t parent_index;
+    bool copy;
 } ecs_tree_spawner_child_t;
 typedef struct {
     ecs_vec_t children;
@@ -1563,7 +1582,8 @@ typedef struct EcsTreeSpawner {
  extern const ecs_entity_t EcsReflexive;
  extern const ecs_entity_t EcsInheritable;
  extern const ecs_entity_t EcsOnInstantiate;
- extern const ecs_entity_t EcsOverride;
+ extern const ecs_entity_t EcsOnInstantiateChildren;
+ extern const ecs_entity_t EcsCopy;
  extern const ecs_entity_t EcsInherit;
  extern const ecs_entity_t EcsDontInherit;
  extern const ecs_entity_t EcsExclusive;
@@ -1807,12 +1827,21 @@ ecs_ref_t ecs_ref_init_id(
     const ecs_world_t *world,
     ecs_entity_t entity,
     ecs_id_t component);
+ecs_ref_t ecs_ref_from_ptr(
+    const ecs_world_t *world,
+    ecs_entity_t entity,
+    ecs_id_t component,
+    void *ptr);
 void* ecs_ref_get_id(
     const ecs_world_t *world,
     ecs_ref_t *ref,
     ecs_id_t component);
 void ecs_ref_update(
     const ecs_world_t *world,
+    ecs_ref_t *ref,
+    ecs_id_t component);
+void ecs_ref_modified_id(
+    ecs_world_t *world,
     ecs_ref_t *ref,
     ecs_id_t component);
 void* ecs_emplace_id(
@@ -2318,6 +2347,8 @@ void ecs_table_lock(
 void ecs_table_unlock(
     ecs_world_t *world,
     ecs_table_t *table);
+bool ecs_table_is_locked(
+    const ecs_table_t *table);
 bool ecs_table_has_flags(
     ecs_table_t *table,
     ecs_flags32_t flags);
@@ -2376,7 +2407,8 @@ void ecs_print_(
     const char *file,
     int32_t line,
     const char *fmt,
-    ...);
+    ...)
+    ;
 void ecs_printv_(
     int32_t level,
     const char *file,
@@ -2388,7 +2420,8 @@ void ecs_log_(
     const char *file,
     int32_t line,
     const char *fmt,
-    ...);
+    ...)
+    ;
 void ecs_logv_(
     int32_t level,
     const char *file,
@@ -2400,20 +2433,23 @@ void ecs_abort_(
     const char *file,
     int32_t line,
     const char *fmt,
-    ...);
+    ...)
+    ;
 void ecs_assert_log_(
     int32_t error_code,
     const char *condition_str,
     const char *file,
     int32_t line,
     const char *fmt,
-    ...);
+    ...)
+    ;
 void ecs_parser_error_(
     const char *name,
     const char *expr,
     int64_t column,
     const char *fmt,
-    ...);
+    ...)
+    ;
 void ecs_parser_errorv_(
     const char *name,
     const char *expr,
@@ -2425,7 +2461,8 @@ void ecs_parser_warning_(
     const char *expr,
     int64_t column,
     const char *fmt,
-    ...);
+    ...)
+    ;
 void ecs_parser_warningv_(
     const char *name,
     const char *expr,
@@ -2444,6 +2481,9 @@ bool ecs_log_enable_timedelta(
 int ecs_log_last_error(void);
 void ecs_log_start_capture(bool capture_try);
 char* ecs_log_stop_capture(void);
+void ecs_log_start_collect_errors(
+    ecs_vec_t *errors);
+void ecs_log_stop_collect_errors(void);
  extern const ecs_entity_t EcsFinal;
  extern const ecs_entity_t EcsSymmetric;
  extern const ecs_entity_t EcsAcyclic;
@@ -2463,6 +2503,9 @@ const ecs_entity_range_t* ecs_entity_range_new(
     uint32_t min,
     uint32_t max);
 void ecs_entity_range_set(
+    ecs_world_t *world,
+    const ecs_entity_range_t *range);
+ecs_entity_t ecs_new_from_range(
     ecs_world_t *world,
     const ecs_entity_range_t *range);
 const ecs_entity_range_t* ecs_entity_range_get(
@@ -2619,11 +2662,13 @@ typedef struct {
     int32_t rc;
     ecs_map_t cmd_captures;
     double last_time;
+    bool readonly;
 } ecs_rest_ctx_t;
 typedef struct {
     uint16_t port;
     char *ipaddr;
     ecs_rest_ctx_t *impl;
+    bool readonly;
 } EcsRest;
 ecs_http_server_t* ecs_rest_server_init(
     ecs_world_t *world,
@@ -2762,7 +2807,7 @@ typedef struct ecs_system_t {
     ecs_ctx_free_t ctx_free;
     ecs_ctx_free_t callback_ctx_free;
     ecs_ctx_free_t run_ctx_free;
-    float time_spent;
+    ecs_vec_t time_spent;
     float time_passed;
     int64_t last_frame;
     flecs_poly_dtor_t dtor;
@@ -3123,7 +3168,6 @@ typedef struct {
     ecs_size_t bytes_locked_components;
     ecs_size_t bytes_type_info;
     ecs_size_t bytes_commands;
-    ecs_size_t bytes_rematch_monitor;
     ecs_size_t bytes_component_ids;
     ecs_size_t bytes_reflection;
     ecs_size_t bytes_tree_spawner;
@@ -3132,10 +3176,8 @@ typedef struct {
     ecs_size_t bytes_rest;
 } ecs_misc_memory_t;
 typedef struct {
-    ecs_size_t bytes_graph_edge;
     ecs_size_t bytes_component_record;
     ecs_size_t bytes_pair_record;
-    ecs_size_t bytes_table_diff;
     ecs_size_t bytes_sparse_chunk;
     ecs_size_t bytes_allocator;
     ecs_size_t bytes_stack_allocator;
@@ -3337,6 +3379,7 @@ typedef struct ecs_entity_to_json_desc_t {
     bool serialize_matches;
     bool (*component_filter)
         (const ecs_world_t *, ecs_entity_t);
+    bool pretty;
 } ecs_entity_to_json_desc_t;
 char* ecs_entity_to_json(
     ecs_world_t *world,
@@ -3369,6 +3412,7 @@ typedef struct ecs_iter_to_json_desc_t {
     bool (*component_filter)
         (const ecs_world_t *, ecs_entity_t);
     ecs_poly_t *query;
+    bool pretty;
 } ecs_iter_to_json_desc_t;
 char* ecs_iter_to_json(
     ecs_iter_t *iter,
@@ -3380,6 +3424,7 @@ int ecs_iter_to_json_buf(
 typedef struct ecs_world_to_json_desc_t {
     bool serialize_builtin;
     bool serialize_modules;
+    bool pretty;
 } ecs_world_to_json_desc_t;
 char* ecs_world_to_json(
     ecs_world_t *world,
@@ -3388,6 +3433,11 @@ int ecs_world_to_json_buf(
     ecs_world_t *world,
     ecs_strbuf_t *buf_out,
     const ecs_world_to_json_desc_t *desc);
+char* ecs_json_pretty(
+    const char *json);
+void ecs_json_pretty_buf(
+    const char *json,
+    ecs_strbuf_t *buf_out);
  extern ecs_entity_t EcsUnitPrefixes;
  extern ecs_entity_t EcsYocto;
  extern ecs_entity_t EcsZepto;
@@ -3518,6 +3568,7 @@ typedef struct EcsScriptMouseEvent {
     bool shift;
     bool alt;
     bool meta;
+    uint64_t id;
 } EcsScriptMouseEvent;
 typedef struct EcsScriptKeyboardEvent {
     char *key;
@@ -3527,16 +3578,217 @@ typedef struct EcsScriptKeyboardEvent {
     bool shift;
     bool alt;
     bool meta;
+    uint64_t id;
 } EcsScriptKeyboardEvent;
+typedef struct EcsScriptFocusEvent {
+    ecs_entity_t target;
+    ecs_entity_t related;
+    uint64_t id;
+} EcsScriptFocusEvent;
+typedef struct EcsScriptActivateEvent {
+    ecs_entity_t target;
+    bool keyboard;
+    float local_x;
+    float local_y;
+    bool ctrl;
+    bool shift;
+    bool alt;
+    bool meta;
+    uint64_t id;
+} EcsScriptActivateEvent;
+typedef enum ecs_script_focus_source_t {
+    EcsScriptFocusPress,
+    EcsScriptFocusSet,
+    EcsScriptFocusScript
+} ecs_script_focus_source_t;
+typedef void (*ecs_script_to_local_t)(
+    ecs_world_t *world,
+    ecs_entity_t entity,
+    float screen_x,
+    float screen_y,
+    float *local_x,
+    float *local_y,
+    void *ctx);
+typedef void (*ecs_script_to_screen_t)(
+    ecs_world_t *world,
+    ecs_entity_t entity,
+    float local_x,
+    float local_y,
+    float *screen_x,
+    float *screen_y,
+    void *ctx);
+typedef ecs_entity_t (*ecs_script_to_focus_t)(
+    ecs_world_t *world,
+    ecs_entity_t entity,
+    ecs_entity_t current,
+    ecs_script_focus_source_t source,
+    void *ctx);
+typedef struct ecs_script_event_hooks_t {
+    ecs_script_to_local_t to_local;
+    ecs_script_to_focus_t to_focus;
+    ecs_script_to_screen_t to_screen;
+    void *ctx;
+} ecs_script_event_hooks_t;
+typedef struct ecs_script_event_result_t {
+    int32_t resolved;
+    bool stopped;
+} ecs_script_event_result_t;
 extern ecs_entity_t FLECS_IDEcsScriptMouseEventID_;
 extern ecs_entity_t FLECS_IDEcsScriptKeyboardEventID_;
-bool ecs_script_mouse_event(
+extern ecs_entity_t FLECS_IDEcsScriptFocusEventID_;
+extern ecs_entity_t FLECS_IDEcsScriptActivateEventID_;
+ecs_script_event_result_t ecs_script_mouse_event(
     ecs_world_t *world,
     const EcsScriptMouseEvent *evt);
-void ecs_script_keyboard_event(
+ecs_script_event_result_t ecs_script_keyboard_event(
     ecs_world_t *world,
     const EcsScriptKeyboardEvent *evt);
-void FlecsScriptEventImport(
+void ecs_script_set_event_hooks(
+    ecs_world_t *world,
+    const ecs_script_event_hooks_t *hooks);
+ecs_entity_t ecs_script_set_focus(
+    ecs_world_t *world,
+    ecs_entity_t entity);
+ecs_entity_t ecs_script_get_focus(
+    const ecs_world_t *world);
+bool ecs_script_get_mouse_state(
+    const ecs_world_t *world,
+    EcsScriptMouseEvent *last_out,
+    ecs_entity_t *pressed_out);
+int32_t ecs_script_event_listeners(
+    const ecs_world_t *world,
+    ecs_entity_t entity,
+    const char **kinds_out,
+    int32_t count);
+void FlecsScriptInputImport(
+    ecs_world_t *world);
+typedef struct ecs_shell_result_t {
+    ecs_vec_t results;
+    ecs_vec_t errors;
+} ecs_shell_result_t;
+typedef struct ecs_shell_resource_t {
+    char *name;
+    char *content_type;
+} ecs_shell_resource_t;
+typedef struct EcsCommandSession {
+    ecs_entity_t scope;
+    ecs_vec_t history;
+    int32_t history_size;
+    ecs_vec_t results;
+    ecs_vec_t resources;
+    char *resource_path;
+} EcsCommandSession;
+typedef struct EcsScriptShell {
+    ecs_vec_t command_paths;
+} EcsScriptShell;
+typedef struct ecs_shell_session_desc_t {
+    ecs_entity_t entity;
+    ecs_entity_t scope;
+    int32_t history_size;
+} ecs_shell_session_desc_t;
+typedef struct ecs_shell_param_info_t {
+    char *name;
+    ecs_entity_t type;
+    bool optional;
+    char *brief;
+} ecs_shell_param_info_t;
+typedef struct ecs_shell_info_t {
+    char *name;
+    char *brief;
+    ecs_vec_t params;
+    ecs_entity_t return_type;
+} ecs_shell_info_t;
+typedef struct ecs_shell_tree_node_t {
+    ecs_entity_t entity;
+    int32_t depth;
+} ecs_shell_tree_node_t;
+typedef struct ecs_shell_component_value_t {
+    ecs_id_t id;
+    ecs_value_t value;
+} ecs_shell_component_value_t;
+typedef struct ecs_shell_entity_info_t {
+    ecs_entity_t entity;
+    uint64_t id;
+    ecs_vec_t components;
+    ecs_vec_t ids;
+} ecs_shell_entity_info_t;
+typedef struct ecs_shell_doc_info_t {
+    ecs_entity_t entity;
+    char *name;
+    char *brief;
+    char *detail;
+    char *link;
+    char *color;
+} ecs_shell_doc_info_t;
+typedef struct ecs_shell_query_row_t {
+    ecs_entity_t entity;
+    ecs_vec_t fields;
+} ecs_shell_query_row_t;
+typedef struct ecs_shell_grep_match_t {
+    ecs_entity_t entity;
+    ecs_id_t id;
+    char *text;
+} ecs_shell_grep_match_t;
+typedef struct ecs_shell_script_info_t {
+    ecs_entity_t script;
+    char *filename;
+    int32_t lines;
+    bool unsaved;
+    char *error;
+} ecs_shell_script_info_t;
+typedef struct ecs_shell_script_line_t {
+    int32_t line;
+    char *text;
+} ecs_shell_script_line_t;
+typedef struct ecs_shell_script_match_t {
+    ecs_entity_t script;
+    int32_t line;
+    char *text;
+} ecs_shell_script_match_t;
+typedef struct ecs_shell_script_location_t {
+    ecs_entity_t script;
+    int32_t line;
+    int32_t column;
+    ecs_entity_t template_;
+    char *statement;
+} ecs_shell_script_location_t;
+typedef struct ecs_shell_script_error_t {
+    ecs_entity_t script;
+    char *error;
+} ecs_shell_script_error_t;
+typedef struct ecs_shell_pointer_state_t {
+    EcsScriptMouseEvent event;
+    ecs_entity_t pressed;
+} ecs_shell_pointer_state_t;
+extern ecs_entity_t FLECS_IDEcsScriptShellID_;
+extern ecs_entity_t FLECS_IDEcsCommandSessionID_;
+extern ecs_entity_t FLECS_IDecs_shell_resource_tID_;
+ecs_entity_t ecs_shell_session_init(
+    ecs_world_t *world,
+    const ecs_shell_session_desc_t *desc);
+ecs_shell_result_t ecs_shell_run(
+    ecs_world_t *world,
+    ecs_entity_t session,
+    const char *cmd);
+void ecs_shell_result_fini(
+    ecs_world_t *world,
+    ecs_shell_result_t *result);
+ecs_entity_t ecs_shell_get_session(
+    const ecs_world_t *world);
+int ecs_shell_resource_create(
+    ecs_world_t *world,
+    ecs_entity_t session,
+    const char *content_type,
+    const void *data,
+    ecs_size_t size,
+    ecs_shell_resource_t *resource);
+void* ecs_shell_resource_read(
+    const ecs_world_t *world,
+    ecs_entity_t session,
+    const char *name,
+    ecs_size_t *size,
+    const char **content_type);
+void FlecsScriptShellImport(
     ecs_world_t *world);
 extern ecs_entity_t FLECS_IDEcsScriptID_;
 extern ecs_entity_t EcsScriptTemplate, FLECS_IDEcsScriptTemplateID_;
@@ -3552,11 +3804,6 @@ extern ecs_entity_t FLECS_IDEcsScriptFunctionID_;
 extern ecs_entity_t FLECS_IDEcsScriptMethodID_;
 extern ecs_entity_t EcsScriptVectorType, FLECS_IDEcsScriptVectorTypeID_;
 typedef struct ecs_script_template_t ecs_script_template_t;
-typedef struct ecs_script_template_ref_t {
-    ecs_entity_t type;
-    void *value;
-} ecs_script_template_ref_t;
-extern ecs_entity_t FLECS_IDecs_script_template_ref_tID_;
 typedef struct ecs_script_var_t {
     const char *name;
     ecs_value_t value;
@@ -3564,6 +3811,7 @@ typedef struct ecs_script_var_t {
     int32_t sp;
     bool is_const;
     bool owned;
+    bool is_local_mut;
 } ecs_script_var_t;
 typedef struct ecs_script_vars_t {
     struct ecs_script_vars_t *parent;
@@ -3591,6 +3839,8 @@ typedef struct EcsScript {
     ecs_vec_t dyn_observers;
     bool skip_unknown;
     bool ir;
+    char *saved_code;
+    ecs_vec_t undo;
 } EcsScript;
 typedef struct ecs_function_ctx_t {
     ecs_world_t *world;
@@ -3612,6 +3862,8 @@ typedef void(*ecs_vector_function_callback_t)(
 typedef struct ecs_script_parameter_t {
     const char *name;
     ecs_entity_t type;
+    bool optional;
+    const char *brief;
 } ecs_script_parameter_t;
 typedef struct ecs_script_eval_desc_t {
     ecs_script_runtime_t *runtime;
@@ -3643,6 +3895,12 @@ typedef enum ecs_script_task_status_t {
     EcsScriptTaskError,
     EcsScriptTaskCancelled
 } ecs_script_task_status_t;
+typedef enum ecs_script_future_status_t {
+    EcsScriptFuturePending,
+    EcsScriptFutureResolved,
+    EcsScriptFutureRejected,
+    EcsScriptFutureCancelled
+} ecs_script_future_status_t;
 typedef enum ecs_script_task_loop_t {
     EcsScriptTaskLoopOnce,
     EcsScriptTaskLoopCount,
@@ -3679,8 +3937,16 @@ int ecs_script_future_reject_id(
     ecs_script_future_t *future,
     ecs_entity_t error,
     const char *msg);
-bool ecs_script_future_is_cancelled(
+ecs_script_future_status_t ecs_script_future_status(
     const ecs_script_future_t *future);
+const ecs_value_t* ecs_script_future_get_value(
+    const ecs_script_future_t *future);
+const char* ecs_script_future_get_error(
+    const ecs_script_future_t *future);
+ecs_entity_t ecs_script_future_get_error_id(
+    const ecs_script_future_t *future);
+void ecs_script_future_cancel(
+    ecs_script_future_t *future);
 ecs_script_future_t* ecs_script_future_retain(
     ecs_script_future_t *future);
 void ecs_script_future_release(
@@ -3703,6 +3969,14 @@ typedef struct ecs_async_function_desc_t {
 ecs_entity_t ecs_async_function_init(
     ecs_world_t *world,
     const ecs_async_function_desc_t *desc);
+ecs_entity_t ecs_async_method_init(
+    ecs_world_t *world,
+    const ecs_async_function_desc_t *desc);
+ecs_script_future_t* ecs_async_function_call(
+    ecs_world_t *world,
+    ecs_entity_t function,
+    int32_t argc,
+    const ecs_value_t *argv);
 typedef struct EcsScriptConstVar {
     ecs_value_t value;
     const ecs_type_info_t *type_info;
@@ -3721,6 +3995,8 @@ struct ecs_script_function_t {
     void *ctx;
     void *binding_ctx;
     ecs_ctx_free_t binding_ctx_free;
+    bool is_event;
+    bool is_mut;
 };
 typedef struct ecs_script_function_t EcsScriptFunction;
 typedef struct ecs_script_function_t EcsScriptMethod;
@@ -3830,6 +4106,9 @@ int ecs_script_reload(
     ecs_world_t *world,
     ecs_entity_t script,
     const char *code);
+int ecs_script_undo(
+    ecs_world_t *world,
+    ecs_entity_t script);
 void ecs_script_clear(
     ecs_world_t *world,
     ecs_entity_t script,
@@ -3883,6 +4162,7 @@ typedef struct ecs_expr_eval_desc_t {
     bool disable_folding;
     bool disable_dynamic_variable_binding;
     bool allow_unresolved_identifiers;
+    bool partial;
     ecs_script_runtime_t *runtime;
     void *script_visitor;
 } ecs_expr_eval_desc_t;
@@ -3960,6 +4240,7 @@ typedef struct ecs_function_desc_t {
     ecs_function_callback_t callback;
     ecs_vector_function_callback_t vector_callbacks[(18)];
     void *ctx;
+    bool is_mut;
 } ecs_function_desc_t;
 ecs_entity_t ecs_function_init(
     ecs_world_t *world,
@@ -3998,10 +4279,14 @@ int ecs_ptr_to_str_buf(
     ecs_entity_t type,
     const void *data,
     ecs_strbuf_t *buf);
+char* ecs_type_to_script(
+    const ecs_world_t *world,
+    ecs_entity_t type);
 typedef struct ecs_expr_node_t ecs_expr_node_t;
 void FlecsScriptImport(
     ecs_world_t *world);
  extern const ecs_entity_t FLECS_IDEcsDocDescriptionID_;
+ extern const ecs_entity_t FLECS_IDEcsDocSourceLocationID_;
  extern const ecs_entity_t EcsDocUuid;
  extern const ecs_entity_t EcsDocBrief;
  extern const ecs_entity_t EcsDocDetail;
@@ -4010,6 +4295,10 @@ void FlecsScriptImport(
 typedef struct EcsDocDescription {
     char *value;
 } EcsDocDescription;
+typedef struct EcsDocSourceLocation {
+    char *file;
+    int32_t line;
+} EcsDocSourceLocation;
 void ecs_doc_set_uuid(
     ecs_world_t *world,
     ecs_entity_t entity,
@@ -4034,6 +4323,11 @@ void ecs_doc_set_color(
     ecs_world_t *world,
     ecs_entity_t entity,
     const char *color);
+void ecs_doc_set_source_location(
+    ecs_world_t *world,
+    ecs_entity_t entity,
+    const char *file,
+    int32_t line);
 const char* ecs_doc_get_uuid(
     const ecs_world_t *world,
     ecs_entity_t entity);
@@ -4050,6 +4344,9 @@ const char* ecs_doc_get_link(
     const ecs_world_t *world,
     ecs_entity_t entity);
 const char* ecs_doc_get_color(
+    const ecs_world_t *world,
+    ecs_entity_t entity);
+const EcsDocSourceLocation* ecs_doc_get_source_location(
     const ecs_world_t *world,
     ecs_entity_t entity);
 void FlecsDocImport(
@@ -4083,6 +4380,7 @@ typedef char* ecs_string_t;
  extern const ecs_entity_t FLECS_IDEcsArrayID_;
  extern const ecs_entity_t FLECS_IDEcsVectorID_;
  extern const ecs_entity_t FLECS_IDEcsMapID_;
+ extern const ecs_entity_t FLECS_IDEcsValueID_;
  extern const ecs_entity_t FLECS_IDEcsOpaqueID_;
  extern const ecs_entity_t FLECS_IDEcsUnitID_;
  extern const ecs_entity_t FLECS_IDEcsUnitPrefixID_;
@@ -4212,6 +4510,9 @@ typedef struct EcsMap {
     ecs_entity_t key_type;
     ecs_entity_t type;
 } EcsMap;
+typedef struct EcsValue {
+    ecs_entity_t type;
+} EcsValue;
 typedef struct ecs_serializer_t {
     int (*value)(
         const struct ecs_serializer_t *ser,
@@ -4545,6 +4846,10 @@ void ecs_value_set(
     ecs_value_t *v,
     ecs_entity_t type,
     const void *ptr);
+void ecs_value_set_type(
+    const ecs_world_t *world,
+    ecs_value_t *v,
+    ecs_entity_t type);
 ecs_value_t ecs_value_new(
     const ecs_world_t *world,
     ecs_entity_t type);
@@ -4630,6 +4935,17 @@ typedef struct ecs_map_desc_t {
 ecs_entity_t ecs_map_type_init(
     ecs_world_t *world,
     const ecs_map_desc_t *desc);
+typedef struct ecs_value_type_desc_t {
+    ecs_entity_t entity;
+    ecs_entity_t type;
+} ecs_value_type_desc_t;
+ecs_entity_t ecs_value_type_init(
+    ecs_world_t *world,
+    const ecs_value_type_desc_t *desc);
+bool ecs_value_type_accepts(
+    const ecs_world_t *world,
+    ecs_entity_t value_type,
+    ecs_entity_t type);
 typedef struct ecs_struct_desc_t {
     ecs_entity_t entity;
     ecs_member_t members[(32)];

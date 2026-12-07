@@ -28,8 +28,8 @@
 
 /* Flecs version macros */
 #define FLECS_VERSION_MAJOR 4  /**< Flecs major version. */
-#define FLECS_VERSION_MINOR 1  /**< Flecs minor version. */
-#define FLECS_VERSION_PATCH 6  /**< Flecs patch version. */
+#define FLECS_VERSION_MINOR 2  /**< Flecs minor version. */
+#define FLECS_VERSION_PATCH 0  /**< Flecs patch version. */
 
 /** Flecs version. */
 #define FLECS_VERSION FLECS_VERSION_IMPL(\
@@ -245,7 +245,8 @@
 #define FLECS_SCRIPT_ASYNC   /**< Async/await support for Flecs script. */
 // #define FLECS_SCRIPT_MATH /**< Math functions for Flecs script (may require linking with libm). */
 // #define FLECS_SCRIPT_PLATFORM /**< Platform constants for Flecs script. */
-#define FLECS_SCRIPT_EVENT   /**< Mouse and keyboard events for Flecs script. */
+#define FLECS_SCRIPT_INPUT   /**< Mouse and keyboard events for Flecs script. */
+#define FLECS_SCRIPT_SHELL /**< Command line interface for interacting with a world. */
 #define FLECS_SYSTEM         /**< System support. */
 #define FLECS_STATS          /**< Track runtime statistics. */
 #define FLECS_TIMER          /**< Timer support. */
@@ -301,8 +302,11 @@
 #ifdef FLECS_NO_SCRIPT_PLATFORM
 #undef FLECS_SCRIPT_PLATFORM
 #endif
-#ifdef FLECS_NO_SCRIPT_EVENT
-#undef FLECS_SCRIPT_EVENT
+#ifdef FLECS_NO_SCRIPT_INPUT
+#undef FLECS_SCRIPT_INPUT
+#endif
+#ifdef FLECS_NO_SCRIPT_SHELL
+#undef FLECS_SCRIPT_SHELL
 #endif
 #ifdef FLECS_NO_STATS
 #undef FLECS_STATS
@@ -356,14 +360,24 @@
 /* Resolve addon dependencies before addon-dependent API declarations. The
  * order of these blocks follows the addon dependency graph, from addons with
  * the most dependencies to addons with the least dependencies. */
-#ifdef FLECS_SCRIPT_EVENT
+#ifdef FLECS_SCRIPT_SHELL
+#ifndef FLECS_QUERY_DSL
+#define FLECS_QUERY_DSL
+#endif
+#ifndef FLECS_JSON
+#define FLECS_JSON
+#endif
+#endif
+
+#ifdef FLECS_SCRIPT_INPUT
 #ifndef FLECS_SCRIPT_ASYNC
 #define FLECS_SCRIPT_ASYNC
 #endif
 #endif
 
 #if defined(FLECS_SCRIPT_ASYNC) || defined(FLECS_SCRIPT_MATH) || \
-    defined(FLECS_SCRIPT_PLATFORM) || defined(FLECS_SCRIPT_EVENT)
+    defined(FLECS_SCRIPT_PLATFORM) || defined(FLECS_SCRIPT_INPUT) || \
+    defined(FLECS_SCRIPT_SHELL)
 #ifndef FLECS_SCRIPT
 #define FLECS_SCRIPT
 #endif
@@ -457,6 +471,9 @@
 #ifndef FLECS_PARSER
 #define FLECS_PARSER
 #endif
+#ifndef FLECS_QUERY_DSL
+#define FLECS_QUERY_DSL
+#endif
 #endif
 
 #ifdef FLECS_UNITS
@@ -508,10 +525,19 @@
 #endif
 #endif
 
+/* With prefabs, the observers that meta creates (the units monitor and the
+ * struct base observer) match inherited components and transitive IsA pairs,
+ * which needs query plans. */
+#if defined(FLECS_META) && defined(FLECS_PREFAB)
+#ifndef FLECS_QUERY_PLANS
+#define FLECS_QUERY_PLANS
+#endif
+#endif
+
 #if defined(FLECS_ALERTS) || defined(FLECS_APP) || defined(FLECS_HTTP) || \
     defined(FLECS_JSON) || defined(FLECS_METRICS) || defined(FLECS_PIPELINE) || \
     defined(FLECS_REST) || defined(FLECS_STATS) || defined(FLECS_SYSTEM) || \
-    defined(FLECS_TIMER)
+    defined(FLECS_TIMER) || defined(FLECS_SCRIPT_SHELL)
 #ifndef FLECS_FRAME
 #define FLECS_FRAME
 #endif
@@ -663,6 +689,7 @@ extern "C" {
 #define EcsWorldMeasureSystemTime     (1u << 6)
 #define EcsWorldMultiThreaded         (1u << 7)
 #define EcsWorldFrameInProgress       (1u << 8)
+#define EcsWorldFiniRoots             (1u << 9)
 
 ////////////////////////////////////////////////////////////////////////////////
 //// OS API flags
@@ -700,11 +727,11 @@ extern "C" {
     (EcsIdOnDeleteTargetPanic|EcsIdOnDeleteTargetRemove|\
         EcsIdOnDeleteTargetDelete)
 
-#define EcsIdOnInstantiateOverride     (1u << 6)
+#define EcsIdOnInstantiateCopy     (1u << 6)
 #define EcsIdOnInstantiateInherit      (1u << 7)
 #define EcsIdOnInstantiateDontInherit  (1u << 8)
 #define EcsIdOnInstantiateMask\
-    (EcsIdOnInstantiateOverride|EcsIdOnInstantiateInherit|\
+    (EcsIdOnInstantiateCopy|EcsIdOnInstantiateInherit|\
         EcsIdOnInstantiateDontInherit)
 
 #define EcsIdExclusive                 (1u << 9)
@@ -722,7 +749,7 @@ extern "C" {
 #define EcsIdHasOnTableDelete          (1u << 20)
 #define EcsIdSparse                    (1u << 21)
 #define EcsIdDontFragment              (1u << 22)
-#define EcsIdMatchDontFragment         (1u << 23) /* For (*, T) wildcards. */
+#define EcsIdMatchDontFragment         (1u << 23) /* For (*, T) and (R, *) wildcards. */
 #define EcsIdOrderedChildren           (1u << 24)
 #define EcsIdSingleton                 (1u << 25)
 #define EcsIdHasUpNotify               (1u << 31)
@@ -747,7 +774,7 @@ extern "C" {
 /* Utilities for converting from flags to instantiate policies and vice versa. */
 #ifdef FLECS_PREFAB
 #define ECS_ID_ON_INSTANTIATE(flags) \
-    ((ecs_entity_t[]){EcsOverride, EcsOverride, EcsInherit, 0, EcsDontInherit}\
+    ((ecs_entity_t[]){EcsCopy, EcsCopy, EcsInherit, 0, EcsDontInherit}\
         [(((flags) & EcsIdOnInstantiateMask) >> 6)])
 #endif
 #define ECS_ID_ON_INSTANTIATE_FLAG(id) \
@@ -797,6 +824,7 @@ extern "C" {
 
 #define EcsEventTableOnly              (1u << 20u) /* Table event (no data, same as iter flags). */
 #define EcsEventNoOnSet                (1u << 16u) /* Don't emit OnSet for inherited IDs. */
+#define EcsEventLifecycle              (1u << 23u)
 
 ////////////////////////////////////////////////////////////////////////////////
 //// Query flags (used by ecs_query_t::flags)
@@ -816,13 +844,11 @@ extern "C" {
 #define EcsQueryHasScopes             (1u << 18u) /* Query has query scopes. */
 #define EcsQueryHasRefs               (1u << 19u) /* Query has terms with static source. */
 #define EcsQueryHasOutTerms           (1u << 20u) /* Query has [out] terms. */
-#define EcsQueryHasNonThisOutTerms    (1u << 21u) /* Query has [out] terms with no $this source. */
 #define EcsQueryHasChangeDetection    (1u << 22u) /* Query has a monitor for change detection. */
 #define EcsQueryIsTrivial             (1u << 23u) /* Query can use trivial evaluation function. */
 #define EcsQueryHasCacheable          (1u << 24u) /* Query has cacheable terms. */
 #define EcsQueryIsCacheable           (1u << 25u) /* All terms of the query are cacheable. */
 #define EcsQueryHasTableThisVar       (1u << 26u) /* Does the query have $this table var. */
-#define EcsQueryCacheYieldEmptyTables (1u << 27u) /* Does the query cache empty tables. */
 #define EcsQueryTrivialCache          (1u << 28u) /* Trivial cache (no wildcards, traversal, order_by, group_by, change detection). */
 #define EcsQueryNested                (1u << 29u) /* Query created by a query (for observer, cache). */
 #define EcsQueryCacheWithFilter       (1u << 30u)
@@ -846,6 +872,7 @@ extern "C" {
 #define EcsTermIsOr                   (1u << 11)
 #define EcsTermDontFragment           (1u << 12)
 #define EcsTermNonFragmentingChildOf  (1u << 13)
+#define EcsTermMatchDontFragment      (1u << 14)
 
 ////////////////////////////////////////////////////////////////////////////////
 //// Observer flags (used by ecs_observer_t::flags)
@@ -944,6 +971,11 @@ extern "C" {
 #elif defined(__EMSCRIPTEN__)
 #define ECS_TARGET_EM
 #define ECS_TARGET_POSIX
+#elif defined(__wasm__)
+/* WebAssembly without Emscripten (e.g. wasm32-unknown-unknown or WASI). The
+ * C library, if any, provides POSIX string functions but no backtraces. */
+#define ECS_TARGET_WASM
+#define ECS_TARGET_POSIX
 #endif
 
 #if defined(__MINGW32__) || defined(__MINGW64__)
@@ -985,6 +1017,18 @@ extern "C" {
     #define ECS_NORETURN __attribute__((noreturn))
 #else
     #define ECS_NORETURN
+#endif
+
+/* Lets GCC and Clang check the arguments of printf-style functions against
+ * their format string. Disabled for MinGW, which by default checks against the
+ * MSVC runtime format rules that don't accept the C99 length modifiers used by
+ * Flecs. */
+#if (defined(ECS_TARGET_GNU) || defined(ECS_TARGET_CLANG)) && \
+    !defined(ECS_TARGET_MINGW)
+    #define ECS_FORMAT(fmt_index, args_index)\
+        __attribute__((format(printf, fmt_index, args_index)))
+#else
+    #define ECS_FORMAT(fmt_index, args_index)
 #endif
 
 /* Ignored warnings */
@@ -1179,7 +1223,7 @@ typedef struct ecs_allocator_t ecs_allocator_t;
 #endif
 
 #ifndef FLECS_NO_ALWAYS_INLINE
-    #if defined(ECS_TARGET_CLANG) || defined(ECS_TARGET_GCC)
+    #if defined(ECS_TARGET_CLANG)
         #define FLECS_ALWAYS_INLINE __attribute__((always_inline))
     #elif defined(ECS_TARGET_MSVC)
         #define FLECS_ALWAYS_INLINE
@@ -1190,7 +1234,7 @@ typedef struct ecs_allocator_t ecs_allocator_t;
     #define FLECS_ALWAYS_INLINE
 #endif
 
-#if defined(ECS_TARGET_CLANG) || defined(ECS_TARGET_GCC)
+#if defined(ECS_TARGET_CLANG) || defined(ECS_TARGET_GNU)
     #define FLECS_NOINLINE __attribute__((noinline))
 #elif defined(ECS_TARGET_MSVC)
     #define FLECS_NOINLINE __declspec(noinline)
@@ -2561,7 +2605,6 @@ typedef struct ecs_stack_page_t {
     void *data; /**< Pointer to the page data. */
     struct ecs_stack_page_t *next; /**< Next page in the list. */
     int16_t sp; /**< Current stack pointer within the page. */
-    uint32_t id; /**< Page identifier. */
 } ecs_stack_page_t;
 
 /** Cursor that marks a position in the stack allocator for later restoration. */
@@ -3080,9 +3123,6 @@ void* flecs_dup(
     const void *src);
 
 #ifndef FLECS_USE_OS_ALLOC
-
-/** Get the dynamic allocator from an object. */
-#define flecs_allocator(obj) (&obj->allocators.dyn)
 
 /** Allocate memory of a given size. */
 #define flecs_alloc(a, size) flecs_balloc(flecs_allocator_get(a, size))
@@ -3663,6 +3703,13 @@ void (*ecs_os_api_cond_wait_t)(
     ecs_os_cond_t cond,
     ecs_os_mutex_t mutex);
 
+typedef
+bool (*ecs_os_api_cond_timedwait_t)(
+    ecs_os_cond_t cond,
+    ecs_os_mutex_t mutex,
+    int32_t sec,
+    int32_t nanosec);
+
 /** OS API sleep function type. */
 typedef
 void (*ecs_os_api_sleep_t)(
@@ -3742,6 +3789,29 @@ size_t (*ecs_os_api_fread_t)(
     size_t count,
     FILE *file);
 
+/** OS API fwrite function type. */
+typedef
+size_t (*ecs_os_api_fwrite_t)(
+    const void *ptr,
+    size_t size,
+    size_t count,
+    FILE *file);
+
+/** OS API mkdir function type.
+ * Returns 0 if the directory was created or already exists.
+ */
+typedef
+int (*ecs_os_api_mkdir_t)(
+    const char *path);
+
+/** OS API remove function type.
+ * Used to remove a file (remove_) or an empty directory (rmdir_). Returns 0 if
+ * the file or directory was removed.
+ */
+typedef
+int (*ecs_os_api_remove_t)(
+    const char *path);
+
 /** OS API performance tracing function type.
  *
  * @param filename The source file name.
@@ -3798,6 +3868,7 @@ typedef struct ecs_os_api_t {
     ecs_os_api_cond_signal_t cond_signal_;         /**< cond_signal callback. */
     ecs_os_api_cond_broadcast_t cond_broadcast_;   /**< cond_broadcast callback. */
     ecs_os_api_cond_wait_t cond_wait_;             /**< cond_wait callback. */
+    ecs_os_api_cond_timedwait_t cond_timedwait_;
 
     /* Time */
     ecs_os_api_sleep_t sleep_;                     /**< sleep callback. */
@@ -3833,6 +3904,10 @@ typedef struct ecs_os_api_t {
     ecs_os_api_fopen_t fopen_;                     /**< fopen callback. */
     ecs_os_api_fclose_t fclose_;                   /**< fclose callback. */
     ecs_os_api_fread_t fread_;                     /**< fread callback. */
+    ecs_os_api_fwrite_t fwrite_;                   /**< fwrite callback. */
+    ecs_os_api_mkdir_t mkdir_;                     /**< mkdir callback. */
+    ecs_os_api_remove_t rmdir_;                    /**< rmdir callback. */
+    ecs_os_api_remove_t remove_;                   /**< remove callback. */
 
     /* Performance tracing */
     ecs_os_api_perf_trace_t perf_trace_push_; /**< perf_trace_push callback. */
@@ -3990,6 +4065,10 @@ void ecs_os_set_api_defaults(void);
 #define ecs_os_fopen(file, mode) ecs_os_api.fopen_(file, mode)
 #define ecs_os_fclose(file) ecs_os_api.fclose_(file)
 #define ecs_os_fread(ptr, size, count, file) ecs_os_api.fread_(ptr, size, count, file)
+#define ecs_os_fwrite(ptr, size, count, file) ecs_os_api.fwrite_(ptr, size, count, file)
+#define ecs_os_mkdir(path) ecs_os_api.mkdir_(path)
+#define ecs_os_rmdir(path) ecs_os_api.rmdir_(path)
+#define ecs_os_remove(path) ecs_os_api.remove_(path)
 
 /* Threads */
 #define ecs_os_thread_new(callback, param) ecs_os_api.thread_new_(callback, param)
@@ -4018,6 +4097,8 @@ void ecs_os_set_api_defaults(void);
 #define ecs_os_cond_signal(cond) ecs_os_api.cond_signal_(cond)
 #define ecs_os_cond_broadcast(cond) ecs_os_api.cond_broadcast_(cond)
 #define ecs_os_cond_wait(cond, mutex) ecs_os_api.cond_wait_(cond, mutex)
+#define ecs_os_cond_timedwait(cond, mutex, sec, nanosec) \
+    ecs_os_api.cond_timedwait_(cond, mutex, sec, nanosec)
 
 /* Time */
 #define ecs_os_sleep(sec, nanosec) ecs_os_api.sleep_(sec, nanosec)
@@ -4271,6 +4352,10 @@ bool ecs_os_has_dl(void);
 /** Are module path functions available? */
 FLECS_API
 bool ecs_os_has_modules(void);
+
+/** Are directory and file removal functions available? */
+FLECS_API
+bool ecs_os_has_dirs(void);
 
 #ifdef __cplusplus
 }
@@ -4914,7 +4999,6 @@ typedef struct ecs_query_op_profile_t {
 /* Trivial query iterator context. */
 typedef struct ecs_query_trivial_ctx_t {
     ecs_table_cache_iter_t it;
-    const ecs_table_record_t *tr;
     int32_t start_from;
     int32_t first_to_eval;
 } ecs_query_trivial_ctx_t;
@@ -4943,6 +5027,7 @@ typedef struct ecs_query_iter_t {
     int32_t cur, all_cur;                     /* Indices into tables and all_tables. */
     bool iter_single_group;
 #endif
+    ecs_component_record_t **cr_cache;        /* Component records, indexed by field. */
     ecs_query_trivial_ctx_t trivial;           /* Uncached trivial iterator state. */
 } ecs_query_iter_t;
 
@@ -5136,15 +5221,18 @@ char* flecs_chresc(
     char delimiter);
 
 /** Parse an escaped character.
- * Parse a character with a potential escape sequence.
+ * Parse a character with a potential escape sequence. A \\uXXXX escape is
+ * written as UTF-8, which can be up to 4 characters.
  *
  * @param in Pointer to a character in the input string.
- * @param out Output string.
+ * @param out Output string (must have space for at least 4 characters).
+ * @param out_len Number of characters written to out.
  * @return Pointer to the character after the last one read.
  */
 const char* flecs_chrparse(
     const char *in,
-    char *out);
+    char *out,
+    int32_t *out_len);
 
 /** Write an escaped string.
  * Write an input string to an output string, escaping characters where necessary.
@@ -5383,7 +5471,7 @@ void flecs_check_exclusive_world_access_read(
 #endif
 
 FLECS_API
-bool flecs_commands_end(
+void flecs_commands_end(
     ecs_world_t *world,
     ecs_stage_t *stage);
 
@@ -5667,7 +5755,7 @@ typedef struct ecs_table_diff_t {
     ecs_flags32_t removed_flags;
 } ecs_table_diff_t;
 
-/** Find the record for an entity.
+/** Get the record for an entity.
  * An entity record contains the table and row for the entity.
  * 
  * To use ecs_record_t::row as the record in the table, use:
@@ -5677,22 +5765,12 @@ typedef struct ecs_table_diff_t {
  * 
  * @param world The world.
  * @param entity The entity.
- * @return The record, NULL if the entity does not exist.
+ * @return The record for the entity.
  */
 FLECS_API
-ecs_record_t* ecs_record_find(
+FLECS_ALWAYS_INLINE ecs_record_t* flecs_entities_get(
     const ecs_world_t *world,
     ecs_entity_t entity);
-
-/** Get the entity corresponding to a record.
- * This operation only works for entities that are not empty.
- *
- * @param record The record for which to obtain the entity ID.
- * @return The entity ID for the record.
- */
-FLECS_API
-ecs_entity_t ecs_record_get_entity(
-    const ecs_record_t *record);
 
 /** Add multiple IDs to an entity.
  * This operation adds multiple IDs with at most one table move.
@@ -5709,6 +5787,16 @@ void flecs_add_ids(
     const ecs_id_t *ids,
     int32_t count);
 
+/** Get the entity ID from an entity record.
+ * This operation only works for entities that are not empty.
+ *
+ * @param record The entity record.
+ * @return The entity ID.
+ */
+FLECS_API
+ecs_entity_t flecs_entity_get_id(
+    const ecs_record_t *record);
+
 /** Get a component from an entity record.
  * This operation returns a pointer to a component for the entity
  * associated with the provided record.
@@ -5718,42 +5806,14 @@ void flecs_add_ids(
  *
  * @param world The world.
  * @param record Record to the entity.
- * @param id The (component) ID.
+ * @param component The component to get.
  * @return Pointer to component, or NULL if entity does not have the component.
- *
- * @see ecs_record_ensure_id()
  */
 FLECS_API
-const void* ecs_record_get_id(
+const void* flecs_entity_get(
     const ecs_world_t *world,
     const ecs_record_t *record,
-    ecs_id_t id);
-
-/** Same as ecs_record_get_id(), but returns a mutable pointer.
- *
- * @param world The world.
- * @param record Record to the entity.
- * @param id The (component) ID.
- * @return Pointer to component, or NULL if entity does not have the component.
- */
-FLECS_API
-void* ecs_record_ensure_id(
-    ecs_world_t *world,
-    ecs_record_t *record,
-    ecs_id_t id);
-
-/** Test if the entity for a record has a (component) ID.
- *
- * @param world The world.
- * @param record Record to the entity.
- * @param id The (component) ID.
- * @return Whether the entity has the component.
- */
-FLECS_API
-bool ecs_record_has_id(
-    ecs_world_t *world,
-    const ecs_record_t *record,
-    ecs_id_t id);
+    ecs_id_t component);
 
 /** Get a component pointer from a column and record.
  * This returns a pointer to the component using a table column index. The
@@ -5761,9 +5821,9 @@ bool ecs_record_has_id(
  * 
  * Usage:
  * @code
- * ecs_record_t *r = ecs_record_find(world, entity);
+ * ecs_record_t *r = flecs_entities_get(world, entity);
  * int32_t column = ecs_table_get_column_index(world, table, ecs_id(Position));
- * Position *ptr = ecs_record_get_by_column(r, column, sizeof(Position));
+ * Position *ptr = flecs_entity_get_column(r, column, sizeof(Position));
  * @endcode
  * 
  * @param record The record.
@@ -5772,7 +5832,7 @@ bool ecs_record_has_id(
  * @return The component pointer.
  */
 FLECS_API
-void* ecs_record_get_by_column(
+void* flecs_entity_get_column(
     const ecs_record_t *record,
     int32_t column,
     size_t size);
@@ -5834,6 +5894,11 @@ const ecs_type_info_t* flecs_component_get_type_info(
 FLECS_API
 ecs_sparse_t* flecs_component_get_sparse(
     const ecs_component_record_t *cr);
+
+FLECS_API
+ecs_type_t flecs_component_get_targets(
+    const ecs_component_record_t *cr,
+    ecs_entity_t entity);
 
 /** Get the first component record with the DontFragment trait.
  * Together with flecs_component_dont_fragment_next() this operation can be
@@ -6229,6 +6294,8 @@ struct ecs_iter_t {
  */
 #define EcsQueryGroupByDesc           (1u << 10u)
 
+#define EcsQueryDontKeepAlive         (1u << 21u)
+
 /** Used with ecs_query_init().
  * 
  * \ingroup queries
@@ -6544,10 +6611,10 @@ typedef struct EcsParent {
 
 /** Component with data to instantiate a non-fragmenting tree. */
 typedef struct {
-    const char *child_name; /**< Name of the prefab child. */
     ecs_table_t *table;     /**< Table in which the child will be stored. */
     uint32_t child;         /**< Prefab child entity (without generation). */
     int32_t parent_index;   /**< Index into the children vector. */
+    bool copy;              /**< Copy components instead of inheriting them. */
 } ecs_tree_spawner_child_t;
 
 /** Tree spawner data for a single hierarchy depth. */
@@ -6714,11 +6781,23 @@ FLECS_API extern const ecs_entity_t EcsInheritable;
 /** Relationship that specifies component inheritance behavior. */
 FLECS_API extern const ecs_entity_t EcsOnInstantiate;
 
+/** Relationship that specifies how children of a prefab are instantiated.
+ * When added to a prefab, the target specifies what happens with the direct
+ * children of the prefab when it is instantiated:
+ *  - `Copy`: copy children (and their components) to the instance.
+ *  - `Inherit`: create instance children that inherit from (IsA) the prefab
+ *    children.
+ *  - `DontInherit`: don't create children for the instance.
+ *
+ * When the trait is not added to a prefab, children created with `ChildOf` are
+ * copied, and children created with the `Parent` component are inherited. */
+FLECS_API extern const ecs_entity_t EcsOnInstantiateChildren;
+
 #ifdef FLECS_PREFAB
-/** Override component on instantiate. 
+/** Copy component on instantiate. 
  * This will copy the component from the base entity `(IsA target)` to the
  * instance. The base component will never be inherited from the prefab. */
-FLECS_API extern const ecs_entity_t EcsOverride;
+FLECS_API extern const ecs_entity_t EcsCopy;
 
 /** Inherit component on instantiate. 
  * This will inherit (share) the component from the base entity `(IsA target)`.
@@ -8040,6 +8119,24 @@ ecs_ref_t ecs_ref_init_id(
     ecs_entity_t entity,
     ecs_id_t component);
 
+/** Create a component ref from an existing pointer.
+ * Same as ecs_ref_init_id(), but uses the provided pointer instead of looking
+ * up the component. This avoids a lookup when the application already has a
+ * pointer to the component, for example from ecs_get_mut_id().
+ *
+ * @param world The world.
+ * @param entity The entity.
+ * @param component The component to create a ref for.
+ * @param ptr Pointer to the component of the entity.
+ * @return The reference.
+ */
+FLECS_API
+ecs_ref_t ecs_ref_from_ptr(
+    const ecs_world_t *world,
+    ecs_entity_t entity,
+    ecs_id_t component,
+    void *ptr);
+
 /** Get a component from a ref.
  * Get a component pointer from a ref. The ref must be created with ecs_ref_init().
  * The specified component must match the component with which the ref was 
@@ -8067,6 +8164,23 @@ void* ecs_ref_get_id(
 FLECS_ALWAYS_INLINE FLECS_API
 void ecs_ref_update(
     const ecs_world_t *world,
+    ecs_ref_t *ref,
+    ecs_id_t component);
+
+/** Signal that the component of a ref has been modified.
+ * Same as ecs_modified_id(), but uses the data cached by the ref to avoid
+ * looking up the entity and component. The specified component must match the
+ * component with which the ref was created.
+ *
+ * @param world The world.
+ * @param ref The ref.
+ * @param component The component the ref was created with.
+ *
+ * @see ecs_modified_id()
+ */
+FLECS_API
+void ecs_ref_modified_id(
+    ecs_world_t *world,
     ecs_ref_t *ref,
     ecs_id_t component);
 
@@ -10848,6 +10962,17 @@ void ecs_table_unlock(
     ecs_world_t *world,
     ecs_table_t *table);
 
+/** Check if a table is locked.
+ * Can be used to check whether an operation that modifies the table would
+ * run into a table lock assert.
+ *
+ * @param table The table.
+ * @return True if the table is locked, false if not (or if table is NULL).
+ */
+FLECS_API
+bool ecs_table_is_locked(
+    const ecs_table_t *table);
+
 /** Test a table for flags.
  * Test if a table has all of the provided flags. See
  * include/flecs/private/api_flags.h for a list of table flags that can be used
@@ -11037,9 +11162,12 @@ int32_t ecs_search_relation_for_entity(
     ecs_id_t *id_out,
     struct ecs_table_record_t **tr_out);
 
-/** Remove all entities in a table. Does not deallocate table memory. 
- * Retaining table memory can be efficient when planning 
- * to refill the table with operations like ecs_bulk_init().
+/** Delete all entities in a table. The entities are deleted as with
+ * ecs_delete(), which cleans up relationships and children that refer to them.
+ * Does not deallocate table memory, unless the cleanup deletes the table (for
+ * example when the table has a pair with one of its own entities as target).
+ * Retaining table memory can be efficient when planning to refill the table
+ * with operations like ecs_bulk_init().
  *
  * @param world The world.
  * @param table The table to clear.
@@ -11451,38 +11579,6 @@ void ecs_table_clear_entities(
 #define ecs_modified_pair(world, subject, first, second)\
     ecs_modified_id(world, subject, ecs_pair(first, second))
 
-/** Get a component from a record. */
-#define ecs_record_get(world, record, T)\
-    (ECS_CAST(const T*, ecs_record_get_id(world, record, ecs_id(T))))
-
-/** Test if a record has a component. */
-#define ecs_record_has(world, record, T)\
-    (ecs_record_has_id(world, record, ecs_id(T)))
-
-/** Get the first element of a pair from a record. */
-#define ecs_record_get_pair(world, record, First, second)\
-    (ECS_CAST(const First*, ecs_record_get_id(world, record, \
-        ecs_pair(ecs_id(First), second))))
-
-/** Get the second element of a pair from a record. */
-#define ecs_record_get_pair_second(world, record, first, Second)\
-    (ECS_CAST(const Second*, ecs_record_get_id(world, record,\
-        ecs_pair(first, ecs_id(Second)))))
-
-/** Ensure a component on a record, return mutable pointer. */
-#define ecs_record_ensure(world, record, T)\
-    (ECS_CAST(T*, ecs_record_ensure_id(world, record, ecs_id(T))))
-
-/** Ensure the first element of a pair on a record, return mutable pointer. */
-#define ecs_record_ensure_pair(world, record, First, second)\
-    (ECS_CAST(First*, ecs_record_ensure_id(world, record, \
-        ecs_pair(ecs_id(First), second))))
-
-/** Ensure the second element of a pair on a record, return mutable pointer. */
-#define ecs_record_ensure_pair_second(world, record, first, Second)\
-    (ECS_CAST(Second*, ecs_record_ensure_id(world, record,\
-        ecs_pair(first, ecs_id(Second)))))
-
 /** Initialize a ref for a component. */
 #define ecs_ref_init(world, entity, T)\
     ecs_ref_init_id(world, entity, ecs_id(T))
@@ -11490,6 +11586,10 @@ void ecs_table_clear_entities(
 /** Get a component from a ref. */
 #define ecs_ref_get(world, ref, T)\
     (ECS_CAST(T*, ecs_ref_get_id(world, ref, ecs_id(T))))
+
+/** Signal that the component of a ref has been modified. */
+#define ecs_ref_modified(world, ref, T)\
+    ecs_ref_modified_id(world, ref, ecs_id(T))
 
 /** @} */
 
@@ -11599,8 +11699,8 @@ void ecs_table_clear_entities(
 
 /** Test if an entity shares a component. */
 #define ecs_shares_id(world, entity, id)\
-    (ecs_search_relation(world, ecs_get_table(world, entity), 0, ecs_id(id), \
-        EcsIsA, 1, 0, 0, 0, 0) != -1)
+    (ecs_search_relation(world, ecs_get_table(world, entity), 0, id, \
+        EcsIsA, EcsUp, NULL, NULL, NULL) != -1)
 
 /** Test if an entity shares a pair. */
 #define ecs_shares_pair(world, entity, first, second)\
@@ -12122,7 +12222,8 @@ void ecs_print_(
     const char *file,
     int32_t line,
     const char *fmt,
-    ...);
+    ...)
+    ECS_FORMAT(4, 5);
 
 /** Print at the provided log level (va_list).
  *
@@ -12153,7 +12254,8 @@ void ecs_log_(
     const char *file,
     int32_t line,
     const char *fmt,
-    ...);
+    ...)
+    ECS_FORMAT(4, 5);
 
 /** Log at the provided level (va_list).
  *
@@ -12184,7 +12286,8 @@ void ecs_abort_(
     const char *file,
     int32_t line,
     const char *fmt,
-    ...);
+    ...)
+    ECS_FORMAT(4, 5);
 
 /** Log an assertion failure.
  *
@@ -12201,7 +12304,8 @@ void ecs_assert_log_(
     const char *file,
     int32_t line,
     const char *fmt,
-    ...);
+    ...)
+    ECS_FORMAT(5, 6);
 
 /** Log a parser error.
  *
@@ -12216,7 +12320,8 @@ void ecs_parser_error_(
     const char *expr,
     int64_t column,
     const char *fmt,
-    ...);
+    ...)
+    ECS_FORMAT(4, 5);
 
 /** Log a parser error (va_list).
  *
@@ -12247,7 +12352,8 @@ void ecs_parser_warning_(
     const char *expr,
     int64_t column,
     const char *fmt,
-    ...);
+    ...)
+    ECS_FORMAT(4, 5);
 
 /** Log a parser warning (va_list).
  *
@@ -12643,6 +12749,33 @@ void ecs_log_start_capture(bool capture_try);
 FLECS_API
 char* ecs_log_stop_capture(void);
 
+/** Start collecting errors.
+ * Errors that are logged after this call are appended to the provided vector
+ * as separate strings, instead of being written to the log. Warnings and other
+ * messages are forwarded to the log. Errors that are captured by a nested call
+ * to ecs_log_start_capture() are not collected, as the code that started the
+ * nested capture handles them.
+ *
+ * Calls to ecs_log_start_collect_errors() can be nested, where errors are
+ * collected by the innermost call. Each call must be matched with a call to
+ * ecs_log_stop_collect_errors().
+ *
+ * The strings in the vector must be freed by the application with
+ * ecs_os_free().
+ *
+ * @param errors An initialized vector (vec<char*>) that receives the errors.
+ */
+FLECS_API
+void ecs_log_start_collect_errors(
+    ecs_vec_t *errors);
+
+/** Stop collecting errors.
+ * Stops collecting errors started by the last call to
+ * ecs_log_start_collect_errors().
+ */
+FLECS_API
+void ecs_log_stop_collect_errors(void);
+
 ////////////////////////////////////////////////////////////////////////////////
 //// Error codes
 ////////////////////////////////////////////////////////////////////////////////
@@ -12924,6 +13057,25 @@ const ecs_entity_range_t* ecs_entity_range_new(
  */
 FLECS_API
 void ecs_entity_range_set(
+    ecs_world_t *world,
+    const ecs_entity_range_t *range);
+
+/** Create a new entity from a specific range.
+ * This function creates a new entity with an id from the specified range,
+ * without changing the active range. If the range has recycled ids, a recycled
+ * id is returned, otherwise a new id is issued from the range.
+ *
+ * When the range is out of available ids, this operation will assert.
+ *
+ * The operation only accepts ranges that have been created by
+ * ecs_entity_range_new().
+ *
+ * @param world The world.
+ * @param range The range to create the entity from.
+ * @return The new entity.
+ */
+FLECS_API
+ecs_entity_t ecs_new_from_range(
     ecs_world_t *world,
     const ecs_entity_range_t *range);
 
@@ -13540,6 +13692,7 @@ typedef struct {
     int32_t rc;                    /**< Reference count. */
     ecs_map_t cmd_captures;        /**< Map of command captures. */
     double last_time;              /**< Last processing time. */
+    bool readonly;                 /**< Refuse requests that modify the world. */
 } ecs_rest_ctx_t;
 
 /** Component that creates a REST API server when instantiated. */
@@ -13547,6 +13700,7 @@ typedef struct {
     uint16_t port;      /**< Port of server (optional, default = 27750). */
     char *ipaddr;       /**< Interface address (optional, default = 0.0.0.0). */
     ecs_rest_ctx_t *impl; /**< Private implementation data. */
+    bool readonly;      /**< Refuse requests that modify the world (optional, default = false). */
 } EcsRest;
 
 /** Create HTTP server for REST API.
@@ -14319,8 +14473,10 @@ typedef struct ecs_system_t {
     /** Callback to free run ctx. */
     ecs_ctx_free_t run_ctx_free;
 
-    /** Time spent on running the system. */
-    ecs_ftime_t time_spent;
+    /** Time spent on running the system in the last frame, per thread. The
+     * vector contains an ecs_ftime_t element for each stage, where the element
+     * index is the stage id. */
+    ecs_vec_t time_spent;
 
     /** Time passed since the last invocation. */
     ecs_ftime_t time_passed;
@@ -14676,7 +14832,7 @@ typedef struct ecs_query_stats_t {
 /** Statistics for a single system (use ecs_system_stats_get()). */
 typedef struct ecs_system_stats_t {
     int64_t first_;                /**< Used for field iteration. Do not set. */
-    ecs_metric_t time_spent;       /**< Time spent processing a system. */
+    ecs_metric_t time_spent;       /**< Time spent processing a system (min/avg/max across threads). */
     int64_t last_;                 /**< Used for field iteration. Do not set. */
 
     bool task;                     /**< Whether the system is a task. */
@@ -15075,7 +15231,6 @@ typedef struct {
     ecs_size_t bytes_locked_components; /**< Locked component map. */
     ecs_size_t bytes_type_info;         /**< Bytes used for storing type information. */
     ecs_size_t bytes_commands;          /**< Command queue. */
-    ecs_size_t bytes_rematch_monitor;   /**< Memory used by monitor used to track rematches. */
     ecs_size_t bytes_component_ids;     /**< Memory used for mapping global to world-local component ids. */
     ecs_size_t bytes_reflection;        /**< Memory used for component reflection not tracked elsewhere. */
     ecs_size_t bytes_tree_spawner;      /**< Memory used for tree (prefab) spawners. */
@@ -15087,10 +15242,8 @@ typedef struct {
 /** Allocator memory.
  * Memory that is allocated by allocators but not in use. */
 typedef struct {
-    ecs_size_t bytes_graph_edge;        /**< Graph edge allocator. */
     ecs_size_t bytes_component_record;  /**< Component record allocator. */
     ecs_size_t bytes_pair_record;       /**< Pair record allocator. */
-    ecs_size_t bytes_table_diff;        /**< Table diff allocator. */
     ecs_size_t bytes_sparse_chunk;      /**< Sparse chunk allocator. */
     ecs_size_t bytes_allocator;         /**< Generic allocator. */
     ecs_size_t bytes_stack_allocator;   /**< Stack allocator. */
@@ -15892,6 +16045,7 @@ typedef struct ecs_entity_to_json_desc_t {
     /** Callback to determine if a component should be serialized. */
     bool (*component_filter)
         (const ecs_world_t *, ecs_entity_t);
+    bool pretty;               /**< Pretty print output (newlines and indentation). */
 } ecs_entity_to_json_desc_t;
 
 /** Utility used to initialize JSON entity serializer. */
@@ -15908,6 +16062,7 @@ typedef struct ecs_entity_to_json_desc_t {
     .serialize_refs = 0, \
     .serialize_matches = false, \
     .component_filter = NULL, \
+    .pretty = false, \
 }
 #else
 #define ECS_ENTITY_TO_JSON_INIT {\
@@ -15922,6 +16077,7 @@ typedef struct ecs_entity_to_json_desc_t {
     0, \
     false, \
     nullptr, \
+    false, \
 }
 #endif
 
@@ -15983,6 +16139,7 @@ typedef struct ecs_iter_to_json_desc_t {
     bool (*component_filter)
         (const ecs_world_t *, ecs_entity_t);
     ecs_poly_t *query;            /**< Query object (required for serialize_query_[plan|profile]). */
+    bool pretty;                  /**< Pretty print output (newlines and indentation). */
 } ecs_iter_to_json_desc_t;
 
 /** Utility used to initialize JSON iterator serializer. */
@@ -16007,7 +16164,8 @@ typedef struct ecs_iter_to_json_desc_t {
     .serialize_matches =         false, \
     .serialize_parents_before_children = false,\
     .component_filter =          NULL, \
-    .query =                     NULL \
+    .query =                     NULL, \
+    .pretty =                    false \
 }
 #else
 #define ECS_ITER_TO_JSON_INIT {\
@@ -16030,7 +16188,8 @@ typedef struct ecs_iter_to_json_desc_t {
     false, \
     false, \
     nullptr, \
-    nullptr \
+    nullptr, \
+    false \
 }
 #endif
 
@@ -16065,6 +16224,7 @@ int ecs_iter_to_json_buf(
 typedef struct ecs_world_to_json_desc_t {
     bool serialize_builtin;    /**< Serialize Flecs built-in modules and contents. */
     bool serialize_modules;    /**< Serialize modules and contents. */
+    bool pretty;               /**< Pretty print output (newlines and indentation). */
 } ecs_world_to_json_desc_t;
 
 /** Serialize world into JSON string.
@@ -16103,6 +16263,33 @@ int ecs_world_to_json_buf(
     ecs_world_t *world,
     ecs_strbuf_t *buf_out,
     const ecs_world_to_json_desc_t *desc);
+
+/** Pretty print a JSON string.
+ * This operation reformats a JSON string so that each object member and array
+ * element is written on its own line, indented by nesting depth. This makes
+ * the output of the JSON serializer easier to read and diff. The pretty
+ * printed JSON can be passed to the JSON deserializer.
+ *
+ * Whitespace outside of strings in the input is ignored, so the operation can
+ * also be used to reformat JSON that is already pretty printed.
+ *
+ * @param json The JSON string to pretty print.
+ * @return The pretty printed JSON string, or NULL if json is NULL.
+ */
+FLECS_API
+char* ecs_json_pretty(
+    const char *json);
+
+/** Pretty print a JSON string to a string buffer.
+ * Same as ecs_json_pretty(), but appends to an ecs_strbuf_t instance.
+ *
+ * @param json The JSON string to pretty print.
+ * @param buf_out The strbuf to append the string to.
+ */
+FLECS_API
+void ecs_json_pretty_buf(
+    const char *json,
+    ecs_strbuf_t *buf_out);
 
 #ifdef __cplusplus
 }
@@ -16562,12 +16749,12 @@ void FlecsScriptPlatformImport(
 
 #endif
 
-#ifdef FLECS_SCRIPT_EVENT
-#ifdef FLECS_NO_SCRIPT_EVENT
-#error "FLECS_NO_SCRIPT_EVENT failed: SCRIPT_EVENT is required by other addons"
+#ifdef FLECS_SCRIPT_INPUT
+#ifdef FLECS_NO_SCRIPT_INPUT
+#error "FLECS_NO_SCRIPT_INPUT failed: SCRIPT_INPUT is required by other addons"
 #endif
 
-#ifdef FLECS_SCRIPT_EVENT
+#ifdef FLECS_SCRIPT_INPUT
 
 #ifndef FLECS_SCRIPT
 #define FLECS_SCRIPT
@@ -16578,14 +16765,14 @@ void FlecsScriptPlatformImport(
 #endif
 
 /**
- * @defgroup c_addons_script_event Script Event
+ * @defgroup c_addons_script_input Script Input
  * @ingroup c_addons
- * Mouse and keyboard events for Flecs script.
+ * Mouse, keyboard and focus events for Flecs script.
  * @{
  */
 
-#ifndef FLECS_SCRIPT_EVENT_H
-#define FLECS_SCRIPT_EVENT_H
+#ifndef FLECS_SCRIPT_INPUT_H
+#define FLECS_SCRIPT_INPUT_H
 
 #ifdef __cplusplus
 extern "C" {
@@ -16593,11 +16780,12 @@ extern "C" {
 
 /** Mouse event.
  * The application resolves the entity under the pointer, passes it as target
- * and provides local_x and local_y relative to that entity. An event is
- * delivered to its target only; when ecs_script_mouse_event() returns true the
- * application propagates the event to the parent of the target by calling it
- * again with the parent as target and coordinates relative to the parent. A
- * propagated event keeps the same screen position and button state.
+ * and provides local_x and local_y relative to that entity. The module delivers
+ * the event to the target and then to its parents, until a script calls
+ * stop_propagation() on the event. Parents receive local_x and local_y from the
+ * to_local hook set with ecs_script_set_event_hooks(), or the screen position
+ * when no hook is set. The target member is the entity under the pointer for every
+ * entity that receives the event.
  *
  * The module derives the kind of event from the button state of the previous
  * event: buttons that were not held produce press and drag, moving with a
@@ -16606,7 +16794,10 @@ extern "C" {
  * is still the pressed entity. Moving without buttons produces move. When the
  * target changes, leave is delivered to the entities that are no longer under
  * the pointer and enter to the entities that newly are, so that moving
- * between children of an entity does not leave and enter the entity.
+ * between children of an entity does not leave and enter the entity. Stopping
+ * propagation does not affect enter and leave.
+ *
+ * When a mouse button goes down, the focus moves to the target.
  */
 typedef struct EcsScriptMouseEvent {
     ecs_entity_t target; /**< Entity under the pointer, 0 if none. */
@@ -16627,11 +16818,13 @@ typedef struct EcsScriptMouseEvent {
     bool shift;        /**< Shift key is held down. */
     bool alt;          /**< Alt/Option key is held down. */
     bool meta;         /**< Meta (Command/Windows) key is held down. */
+
+    uint64_t id;       /**< Set by the module. 0 for enter and leave. */
 } EcsScriptMouseEvent;
 
 /** Keyboard event.
- * Keyboard events are delivered to the entity that received the last mouse
- * press and to its parents.
+ * Keyboard events are delivered to the focus and then to its parents, until a
+ * script calls stop_propagation() on the event.
  */
 typedef struct EcsScriptKeyboardEvent {
     char *key;         /**< Key value, for example "a", "Enter" or "ArrowLeft". Not owned. */
@@ -16642,7 +16835,133 @@ typedef struct EcsScriptKeyboardEvent {
     bool shift;        /**< Shift key is held down. */
     bool alt;          /**< Alt/Option key is held down. */
     bool meta;         /**< Meta (Command/Windows) key is held down. */
+
+    uint64_t id;       /**< Set by the module. */
 } EcsScriptKeyboardEvent;
+
+/** Focus event.
+ * When the focus moves, blur is delivered to the entity that lost the focus
+ * and focus to the entity that gained it. Both events are also delivered to
+ * the parents of these entities, until a script calls stop_propagation().
+ */
+typedef struct EcsScriptFocusEvent {
+    ecs_entity_t target;  /**< Entity that gained (focus) or lost (blur) the focus. */
+    ecs_entity_t related; /**< The other entity of the change, 0 if none. */
+
+    uint64_t id;          /**< Set by the module. */
+} EcsScriptFocusEvent;
+
+/** Activate event.
+ * An entity is activated when it is clicked, when Enter goes down (not on a
+ * repeat) while it has the focus, or when Space comes up after it went down
+ * while the entity had the focus. The key names "Space" and " " are both
+ * accepted for Space.
+ *
+ * Activation is delivered to the activated entity and then to its parents,
+ * together with the mouse or keyboard event that caused it. Calling
+ * stop_propagation() on either event stops both.
+ */
+typedef struct EcsScriptActivateEvent {
+    ecs_entity_t target;  /**< Entity that was activated. */
+    bool keyboard;        /**< True when activated by a key, false for a click. */
+
+    float local_x;        /**< X position of the click relative to the receiving entity, 0 for keys. */
+    float local_y;        /**< Y position of the click relative to the receiving entity, 0 for keys. */
+
+    bool ctrl;            /**< Control key is held down. */
+    bool shift;           /**< Shift key is held down. */
+    bool alt;             /**< Alt/Option key is held down. */
+    bool meta;            /**< Meta (Command/Windows) key is held down. */
+
+    uint64_t id;          /**< Set by the module. */
+} EcsScriptActivateEvent;
+
+/** What caused a focus change. */
+typedef enum ecs_script_focus_source_t {
+    EcsScriptFocusPress,  /**< A mouse button went down. */
+    EcsScriptFocusSet,    /**< ecs_script_set_focus(). */
+    EcsScriptFocusScript  /**< The focus() script function. */
+} ecs_script_focus_source_t;
+
+/** Converts a screen position to a position relative to an entity.
+ * Called for each parent a mouse event propagates to. local_x and local_y are
+ * initialized to the screen position.
+ *
+ * @param world The world.
+ * @param entity The entity that receives the event.
+ * @param screen_x X position in window coordinates.
+ * @param screen_y Y position in window coordinates.
+ * @param local_x Out: X position relative to entity.
+ * @param local_y Out: Y position relative to entity.
+ * @param ctx Context of the event hooks.
+ */
+typedef void (*ecs_script_to_local_t)(
+    ecs_world_t *world,
+    ecs_entity_t entity,
+    float screen_x,
+    float screen_y,
+    float *local_x,
+    float *local_y,
+    void *ctx);
+
+/** Converts a position relative to an entity to a screen position.
+ * This is the inverse of ecs_script_to_local_t. It is used by code that
+ * emits events for a position relative to an entity, such as the move command
+ * of the script shell addon. screen_x and screen_y are initialized to the
+ * local position.
+ *
+ * @param world The world.
+ * @param entity The entity the position is relative to.
+ * @param local_x X position relative to entity.
+ * @param local_y Y position relative to entity.
+ * @param screen_x Out: X position in window coordinates.
+ * @param screen_y Out: Y position in window coordinates.
+ * @param ctx Context of the event hooks.
+ */
+typedef void (*ecs_script_to_screen_t)(
+    ecs_world_t *world,
+    ecs_entity_t entity,
+    float local_x,
+    float local_y,
+    float *screen_x,
+    float *screen_y,
+    void *ctx);
+
+/** Decides which entity receives the focus.
+ * Called before the focus changes. Return the entity that should receive the
+ * focus. To keep the focus where it is, return current.
+ *
+ * This lets an application decide which entities can have the focus. For
+ * example, a click on the label of a button can focus the button instead of
+ * the label, and a click on a background panel can leave the focus unchanged.
+ *
+ * @param world The world.
+ * @param entity The entity that would receive the focus, 0 if none.
+ * @param current The entity that has the focus, 0 if none.
+ * @param source What caused the change.
+ * @param ctx Context of the event hooks.
+ * @return The entity that receives the focus, 0 for none.
+ */
+typedef ecs_entity_t (*ecs_script_to_focus_t)(
+    ecs_world_t *world,
+    ecs_entity_t entity,
+    ecs_entity_t current,
+    ecs_script_focus_source_t source,
+    void *ctx);
+
+/** Application hooks of the script input module. */
+typedef struct ecs_script_event_hooks_t {
+    ecs_script_to_local_t to_local;   /**< Converts positions for parents. */
+    ecs_script_to_focus_t to_focus;   /**< Decides which entity receives the focus. */
+    ecs_script_to_screen_t to_screen; /**< Converts local positions to screen positions. */
+    void *ctx;                        /**< Context passed to the hooks. */
+} ecs_script_event_hooks_t;
+
+/** Result of emitting an event. */
+typedef struct ecs_script_event_result_t {
+    int32_t resolved; /**< Number of listeners that received the event. */
+    bool stopped;     /**< Whether a listener stopped propagation of the event. */
+} ecs_script_event_result_t;
 
 FLECS_API
 extern ECS_COMPONENT_DECLARE(EcsScriptMouseEvent);
@@ -16650,43 +16969,508 @@ extern ECS_COMPONENT_DECLARE(EcsScriptMouseEvent);
 FLECS_API
 extern ECS_COMPONENT_DECLARE(EcsScriptKeyboardEvent);
 
+FLECS_API
+extern ECS_COMPONENT_DECLARE(EcsScriptFocusEvent);
+
+FLECS_API
+extern ECS_COMPONENT_DECLARE(EcsScriptActivateEvent);
+
 /** Emit mouse event.
- * Resolves the on.press, on.drag, on.release, on.click, on.move, on.enter and
- * on.leave calls that wait for the event on its target and resumes the async
- * blocks that became ready. When delta_x and delta_y are both zero they are
- * computed from the previous event.
+ * Resolves the on.press, on.drag, on.release, on.click, on.activate, on.move,
+ * on.enter and on.leave calls that wait for the event on its target and its
+ * parents. The async blocks that became ready are resumed after each entity,
+ * before the event propagates to its parent. When delta_x and delta_y are both
+ * zero they are computed from the previous event.
  *
  * @param world The world.
  * @param evt The event.
- * @return Whether the event should be propagated to the parent of the target.
+ * @return The number of listeners that received the event, including enter
+ *   and leave, and whether propagation was stopped.
  */
 FLECS_API
-bool ecs_script_mouse_event(
+ecs_script_event_result_t ecs_script_mouse_event(
     ecs_world_t *world,
     const EcsScriptMouseEvent *evt);
 
 /** Emit keyboard event.
- * Resolves the on.key_down and on.key_up calls that wait for the event and
- * resumes the async blocks that became ready.
+ * Resolves the on.key_down and on.key_up calls that wait for the event on the
+ * focus and its parents, and on.activate for Enter and Space. The async blocks that became ready are resumed after
+ * each entity, before the event propagates to its parent.
  *
  * @param world The world.
  * @param evt The event.
+ * @return The number of listeners that received the event, including
+ *   on.activate, and whether propagation was stopped.
  */
 FLECS_API
-void ecs_script_keyboard_event(
+ecs_script_event_result_t ecs_script_keyboard_event(
     ecs_world_t *world,
     const EcsScriptKeyboardEvent *evt);
+
+/** Set application hooks of the script input module.
+ * Replaces the hooks that were set before.
+ *
+ * @param world The world.
+ * @param hooks The hooks, NULL to remove all hooks.
+ */
+FLECS_API
+void ecs_script_set_event_hooks(
+    ecs_world_t *world,
+    const ecs_script_event_hooks_t *hooks);
+
+/** Set the focus.
+ * The focus receives keyboard events.
+ *
+ * @param world The world.
+ * @param entity The entity, 0 to clear the focus.
+ * @return The focus after the call, which the to_focus hook may change.
+ */
+FLECS_API
+ecs_entity_t ecs_script_set_focus(
+    ecs_world_t *world,
+    ecs_entity_t entity);
+
+/** Get the focus.
+ *
+ * @param world The world.
+ * @return The focus, 0 if there is none.
+ */
+FLECS_API
+ecs_entity_t ecs_script_get_focus(
+    const ecs_world_t *world);
+
+/** Get the state of the mouse.
+ * Returns the last mouse event that was emitted with ecs_script_mouse_event()
+ * and the entity that received the press of the buttons that are held down.
+ *
+ * @param world The world.
+ * @param last_out Out: the last mouse event (optional).
+ * @param pressed_out Out: the entity that was pressed while buttons are held
+ *   down, 0 if no buttons are held down (optional).
+ * @return True if a mouse event was emitted, false if not.
+ */
+FLECS_API
+bool ecs_script_get_mouse_state(
+    const ecs_world_t *world,
+    EcsScriptMouseEvent *last_out,
+    ecs_entity_t *pressed_out);
+
+/** Get the kinds of events that scripts wait for on an entity.
+ * Writes the names of the event kinds (for example "press" or "key_down") of
+ * the on.* calls that are waiting for an event on the entity. Each kind is
+ * written once. The names are statically allocated.
+ *
+ * @param world The world.
+ * @param entity The entity.
+ * @param kinds_out Array that receives the event kinds (optional).
+ * @param count Size of the kinds_out array.
+ * @return The number of event kinds, which may be larger than count.
+ */
+FLECS_API
+int32_t ecs_script_event_listeners(
+    const ecs_world_t *world,
+    ecs_entity_t entity,
+    const char **kinds_out,
+    int32_t count);
 
 /** Script event import function.
  * Usage:
  * @code
- * ECS_IMPORT(world, FlecsScriptEvent)
+ * ECS_IMPORT(world, FlecsScriptInput)
  * @endcode
  *
  * @param world The world.
  */
 FLECS_API
-void FlecsScriptEventImport(
+void FlecsScriptInputImport(
+    ecs_world_t *world);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif
+
+/** @} */
+
+#endif
+
+#endif
+
+#ifdef FLECS_SCRIPT_SHELL
+#ifdef FLECS_NO_SCRIPT_SHELL
+#error "FLECS_NO_SCRIPT_SHELL failed: SCRIPT_SHELL is required by other addons"
+#endif
+
+#ifdef FLECS_SCRIPT_SHELL
+
+#ifndef FLECS_SCRIPT
+#define FLECS_SCRIPT
+#endif
+
+#ifndef FLECS_QUERY_DSL
+#define FLECS_QUERY_DSL
+#endif
+
+#ifndef FLECS_FRAME
+#define FLECS_FRAME
+#endif
+
+#ifndef FLECS_JSON
+#define FLECS_JSON
+#endif
+
+/**
+ * @defgroup c_addons_script_shell Script Shell
+ * @ingroup c_addons
+ * Command line interface for interacting with a world.
+ *
+ * Commands are script functions. The command_paths member of the
+ * EcsScriptShell singleton lists the scopes that contain commands. When
+ * running a command, the scopes are searched in order and the first function
+ * with a matching name is used. The builtin commands are stored in:
+ *
+ * - flecs.script.shell.commands.core
+ * - flecs.script.shell.commands.input
+ * - flecs.script.shell.commands.script
+ *
+ * Applications can add commands by appending their own scopes to
+ * command_paths.
+ *
+ * Each command has typed parameters and a typed return value. A command line
+ * is parsed into a command name and arguments, where arguments are separated
+ * by whitespace:
+ *
+ * - A token that starts with `"` ends at the next unescaped `"`. The quotes are
+ *   removed and escape sequences (`\n`, `\t`, ...) are processed.
+ * - A token that starts with three backticks ends at the next three backticks.
+ *   The backticks are removed, the text in between is not processed.
+ * - `()`, `{}` and `[]` group a token and can be nested. They are passed to
+ *   the command unchanged.
+ *
+ * Arguments for string parameters are passed as is. Arguments for other
+ * parameters are parsed as expressions of the parameter type. Identifiers are
+ * resolved relative to the scope of the session. For entity parameters `$`
+ * means the singleton, which uses the component argument as entity.
+ *
+ * Commands with optional parameters can be called with fewer arguments. Use
+ * the help command to list the commands and their parameters.
+ *
+ * A command line can contain multiple commands separated by `;`. Commands run
+ * in order, and each command sees the session state left by the previous one.
+ * When a command fails the remaining commands do not run. A `;` in a quoted
+ * string, between backticks or in a group is not a separator.
+ *
+ * Commands can store files, like images, as resources of the session with
+ * ecs_shell_resource_create(). A command signals that it returned a resource
+ * by returning the flecs.script.shell.resource type (ecs_shell_resource_t).
+ * Clients can then fetch the content of the resource with the REST API:
+ *
+ * @code
+ * GET /shell/session/<session>/resource/<name>
+ * @endcode
+ *
+ * Resources are stored in CWD/.flecs/shell/<session>/<name>. The directory is
+ * created when the first resource of a session is created, and is deleted
+ * together with the session.
+ * @{
+ */
+
+#ifndef FLECS_SCRIPT_SHELL_H
+#define FLECS_SCRIPT_SHELL_H
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/** Default number of commands kept in the history of a session. */
+#ifndef FLECS_SCRIPT_SHELL_HISTORY_SIZE
+#define FLECS_SCRIPT_SHELL_HISTORY_SIZE (256)
+#endif
+
+/** Result of running a command line. */
+typedef struct ecs_shell_result_t {
+    /** Values returned by the commands that ran, one entry per command in the
+     * order of the command line (vec<ecs_value_t>). The last entry belongs to
+     * the command that failed, if any. An entry is empty when the command has
+     * no return value or failed. Commands that edit script code are the
+     * exception: when the edit was applied but reloading the script failed,
+     * the entry is set together with the errors of the reload. */
+    ecs_vec_t results;
+
+    /** Errors logged while the commands ran, one entry per error (vec<char*>). */
+    ecs_vec_t errors;
+} ecs_shell_result_t;
+
+/** Resource created by a command, see ecs_shell_resource_create(). */
+typedef struct ecs_shell_resource_t {
+    char *name;              /**< Name of the resource, unique within the session. */
+    char *content_type;      /**< Content type (for example "image/png"). */
+} ecs_shell_resource_t;
+
+/** Command session.
+ * A session stores the scope relative to which commands resolve identifiers,
+ * and a bounded history of the commands that ran in the session together with
+ * their results.
+ *
+ * The results are stored as JSON objects with the scope in which the command
+ * ran, and the type, result and errors of the command:
+ *
+ * @code
+ * {"scope":"parent", "type":"flecs.meta.string", "result":"...", "errors":[]}
+ * @endcode
+ *
+ * The type and result members are omitted when the command did not return a
+ * value. The results and resources members are not reflected.
+ */
+typedef struct EcsCommandSession {
+    ecs_entity_t scope;      /**< Current scope, 0 for the root. */
+    ecs_vec_t history;       /**< Commands that ran, oldest first (vec<char*>). */
+    int32_t history_size;    /**< Maximum number of commands in the history. */
+    ecs_vec_t results;       /**< JSON results of the commands in the history (vec<char*>). */
+    ecs_vec_t resources;     /**< Resources created by commands (vec<ecs_shell_resource_t>). */
+    char *resource_path;     /**< Directory with the resource files, NULL if no resources were created. */
+} EcsCommandSession;
+
+/** Shell singleton. */
+typedef struct EcsScriptShell {
+    ecs_vec_t command_paths; /**< Scopes that contain commands, searched in order (vec<ecs_entity_t>). */
+} EcsScriptShell;
+
+/** Used with ecs_shell_session_init(). */
+typedef struct ecs_shell_session_desc_t {
+    ecs_entity_t entity;     /**< Entity to use for the session (optional). */
+    ecs_entity_t scope;      /**< Initial scope (optional, default is root). */
+    int32_t history_size;    /**< History size (optional, default is FLECS_SCRIPT_SHELL_HISTORY_SIZE). */
+} ecs_shell_session_desc_t;
+
+/** Parameter of a command, returned by help. */
+typedef struct ecs_shell_param_info_t {
+    char *name;              /**< Parameter name. */
+    ecs_entity_t type;       /**< Parameter type. */
+    bool optional;           /**< Whether the parameter is optional. */
+    char *brief;             /**< Parameter description. */
+} ecs_shell_param_info_t;
+
+/** Command, returned by help. */
+typedef struct ecs_shell_info_t {
+    char *name;              /**< Command name. */
+    char *brief;             /**< Command description. */
+    ecs_vec_t params;        /**< Parameters (vec<ecs_shell_param_info_t>). */
+    ecs_entity_t return_type; /**< Return type, 0 if the command has no result. */
+} ecs_shell_info_t;
+
+/** Entity in a tree, returned by tree. */
+typedef struct ecs_shell_tree_node_t {
+    ecs_entity_t entity;     /**< The entity. */
+    int32_t depth;           /**< Depth relative to the scope, 0 for children. */
+} ecs_shell_tree_node_t;
+
+/** Component and value. */
+typedef struct ecs_shell_component_value_t {
+    ecs_id_t id;             /**< Component id. */
+    ecs_value_t value;       /**< Component value. */
+} ecs_shell_component_value_t;
+
+/** Entity information, returned by cat. */
+typedef struct ecs_shell_entity_info_t {
+    ecs_entity_t entity;     /**< The entity. */
+    uint64_t id;             /**< Numeric entity id. */
+    ecs_vec_t components;    /**< Components with values (vec<ecs_shell_component_value_t>). */
+    ecs_vec_t ids;           /**< Ids without values (vec<ecs_id_t>). */
+} ecs_shell_entity_info_t;
+
+/** Documentation, returned by man. */
+typedef struct ecs_shell_doc_info_t {
+    ecs_entity_t entity;     /**< The entity. */
+    char *name;              /**< Doc name. */
+    char *brief;             /**< Brief description. */
+    char *detail;            /**< Detailed description. */
+    char *link;              /**< Link to external documentation. */
+    char *color;             /**< Color. */
+} ecs_shell_doc_info_t;
+
+/** Query result row, returned by query. */
+typedef struct ecs_shell_query_row_t {
+    ecs_entity_t entity;     /**< Matched entity, 0 if the query has no $this. */
+    ecs_vec_t fields;        /**< Fields with a value (vec<ecs_shell_component_value_t>). */
+} ecs_shell_query_row_t;
+
+/** Match returned by grep. */
+typedef struct ecs_shell_grep_match_t {
+    ecs_entity_t entity;     /**< Entity that matched. */
+    ecs_id_t id;             /**< Component that matched, 0 for the name. */
+    char *text;              /**< Text that matched (name, id or value). */
+} ecs_shell_grep_match_t;
+
+/** Script, returned by scripts. */
+typedef struct ecs_shell_script_info_t {
+    ecs_entity_t script;     /**< Script entity. */
+    char *filename;          /**< Filename, NULL if not loaded from a file. */
+    int32_t lines;           /**< Number of lines. */
+    bool unsaved;            /**< Whether the code differs from the saved code. */
+    char *error;             /**< Error of last evaluation, NULL if none. */
+} ecs_shell_script_info_t;
+
+/** Line of script code. */
+typedef struct ecs_shell_script_line_t {
+    int32_t line;            /**< Line number (1 based). */
+    char *text;              /**< Text of the line. */
+} ecs_shell_script_line_t;
+
+/** Match returned by script_grep. */
+typedef struct ecs_shell_script_match_t {
+    ecs_entity_t script;     /**< Script entity. */
+    int32_t line;            /**< Line number (1 based). */
+    char *text;              /**< Text of the line. */
+} ecs_shell_script_match_t;
+
+/** Location of an entity statement, returned by script_where. */
+typedef struct ecs_shell_script_location_t {
+    ecs_entity_t script;     /**< Script that declares the entity. */
+    int32_t line;            /**< Line of the statement (1 based). */
+    int32_t column;          /**< Column of the statement (1 based). */
+    ecs_entity_t template_;  /**< Template that declares the statement, if any. */
+    char *statement;         /**< First line of the statement. */
+} ecs_shell_script_location_t;
+
+/** Script error, returned by script_errors. */
+typedef struct ecs_shell_script_error_t {
+    ecs_entity_t script;     /**< Script entity. */
+    char *error;             /**< Error message. */
+} ecs_shell_script_error_t;
+
+#ifdef FLECS_SCRIPT_INPUT
+/** Pointer state, returned by pointer. */
+typedef struct ecs_shell_pointer_state_t {
+    EcsScriptMouseEvent event; /**< Last mouse event. */
+    ecs_entity_t pressed;    /**< Entity pressed by held buttons, 0 if none. */
+} ecs_shell_pointer_state_t;
+#endif
+
+/** Shell component. */
+FLECS_API
+extern ECS_COMPONENT_DECLARE(EcsScriptShell);
+
+/** Session component. */
+FLECS_API
+extern ECS_COMPONENT_DECLARE(EcsCommandSession);
+
+/** Resource type (flecs.script.shell.resource). */
+FLECS_API
+extern ECS_COMPONENT_DECLARE(ecs_shell_resource_t);
+
+/** Create a command session.
+ * When no entity is provided, the session is created in the
+ * script.shell.sessions scope.
+ *
+ * @param world The world.
+ * @param desc Session parameters (optional).
+ * @return The session entity, 0 if failed.
+ */
+FLECS_API
+ecs_entity_t ecs_shell_session_init(
+    ecs_world_t *world,
+    const ecs_shell_session_desc_t *desc);
+
+/** Run a command line.
+ * Parses the command line, runs its commands and returns their results and the
+ * errors that were logged while they ran. Commands are separated by `;`. When a
+ * command fails the remaining commands do not run. Each command that ran and a
+ * JSON snapshot of its result are added to the history of the session. The
+ * result must be freed with ecs_shell_result_fini().
+ *
+ * @param world The world.
+ * @param session The session.
+ * @param cmd The command line.
+ * @return The results of the commands.
+ */
+FLECS_API
+ecs_shell_result_t ecs_shell_run(
+    ecs_world_t *world,
+    ecs_entity_t session,
+    const char *cmd);
+
+/** Free the resources of a command result.
+ *
+ * @param world The world.
+ * @param result The result.
+ */
+FLECS_API
+void ecs_shell_result_fini(
+    ecs_world_t *world,
+    ecs_shell_result_t *result);
+
+/** Get the session of the running command.
+ * Commands use this to access the session that they run in.
+ *
+ * @param world The world.
+ * @return The session, or 0 when called outside of ecs_shell_run().
+ */
+FLECS_API
+ecs_entity_t ecs_shell_get_session(
+    const ecs_world_t *world);
+
+/** Create a resource in a session.
+ * Writes the data to a new file in the resource directory of the session, and
+ * adds the resource to the session. The resource directory is created when the
+ * first resource is created. Files are written with the OS API.
+ *
+ * A command that returns a resource typically does:
+ *
+ * @code
+ * ecs_shell_resource_create(ctx->world, ecs_shell_get_session(ctx->world),
+ *     "image/png", data, size, result->ptr);
+ * @endcode
+ *
+ * @param world The world.
+ * @param session The session.
+ * @param content_type The content type of the data (optional).
+ * @param data The data to store.
+ * @param size The size of the data.
+ * @param resource Out parameter for the created resource (optional). The
+ *        members must be freed by the caller.
+ * @return Zero if success, non-zero if failed.
+ */
+FLECS_API
+int ecs_shell_resource_create(
+    ecs_world_t *world,
+    ecs_entity_t session,
+    const char *content_type,
+    const void *data,
+    ecs_size_t size,
+    ecs_shell_resource_t *resource);
+
+/** Read a resource of a session.
+ * Only resources that were created in the session can be read.
+ *
+ * @param world The world.
+ * @param session The session.
+ * @param name The name of the resource.
+ * @param size Out parameter for the size of the data.
+ * @param content_type Out parameter for the content type (optional). The
+ *        string is owned by the session.
+ * @return The data, NULL if the resource does not exist or could not be read.
+ *         The data must be freed with ecs_os_free().
+ */
+FLECS_API
+void* ecs_shell_resource_read(
+    const ecs_world_t *world,
+    ecs_entity_t session,
+    const char *name,
+    ecs_size_t *size,
+    const char **content_type);
+
+/** Script shell import function.
+ * Usage:
+ * @code
+ * ECS_IMPORT(world, FlecsScriptShell)
+ * @endcode
+ *
+ * @param world The world.
+ */
+FLECS_API
+void FlecsScriptShellImport(
     ecs_world_t *world);
 
 #ifdef __cplusplus
@@ -16801,14 +17585,6 @@ extern ECS_DECLARE(EcsScriptVectorType);
 /* Script template. */
 typedef struct ecs_script_template_t ecs_script_template_t;
 
-typedef struct ecs_script_template_ref_t {
-    ecs_entity_t type;
-    void *value;
-} ecs_script_template_ref_t;
-
-FLECS_API
-extern ECS_COMPONENT_DECLARE(ecs_script_template_ref_t);
-
 /** Script variable. */
 typedef struct ecs_script_var_t {
     const char *name;                    /**< Variable name. */
@@ -16817,6 +17593,7 @@ typedef struct ecs_script_var_t {
     int32_t sp;                          /**< Stack pointer. */
     bool is_const;                       /**< Whether the variable is constant. */
     bool owned;                          /**< Whether the scope owns the value storage. */
+    bool is_local_mut;                   /**< Whether the variable is a mut local of an async block. */
 } ecs_script_var_t;
 
 /** Script variable scope. */
@@ -16856,7 +17633,21 @@ typedef struct EcsScript {
     ecs_vec_t dyn_observers;            /**< Observers for refs resolved at runtime. */
     bool skip_unknown;                  /**< Skip unknown components when loading. */
     bool ir;                            /**< Evaluate script with IR runtime. */
+
+    /** Code as it was last loaded or saved. For scripts loaded from a file
+     * this is the content of the file when it was last read or written. Used
+     * to detect unsaved changes and changes to the file on disk. */
+    char *saved_code;
+
+    /** Previous versions of the code, most recent last (vec<char*>). Updating
+     * the code of the script appends the replaced code. See ecs_script_undo(). */
+    ecs_vec_t undo;
 } EcsScript;
+
+/** Maximum number of versions kept in the undo history of a script. */
+#ifndef FLECS_SCRIPT_UNDO_MAX
+#define FLECS_SCRIPT_UNDO_MAX (64)
+#endif
 
 /** Script function context. */
 typedef struct ecs_function_ctx_t {
@@ -16885,6 +17676,13 @@ typedef void(*ecs_vector_function_callback_t)(
 typedef struct ecs_script_parameter_t {
     const char *name;       /**< Parameter name. */
     ecs_entity_t type;      /**< Parameter type. */
+
+    /** Parameter may be omitted by the caller. Optional parameters must come
+     * after the required parameters. The argc argument of the function callback
+     * indicates how many arguments were provided. */
+    bool optional;
+
+    const char *brief;      /**< Short description of the parameter (optional). */
 } ecs_script_parameter_t;
 
 /** Used with ecs_script_parse() and ecs_script_eval(). */
@@ -16954,7 +17752,8 @@ FLECS_API
 extern ECS_COMPONENT_DECLARE(EcsScriptTask);
 
 /** Future for the result of an async function call.
- * A future is created when a script awaits an async function, and is passed to
+ * A future is created when an async function is called, either by a script
+ * that awaits the function or by ecs_async_function_call(), and is passed to
  * the async function callback. The callback (or code invoked by it, possibly
  * on another thread) completes the future with ecs_script_future_resolve() or
  * ecs_script_future_reject(), after which the awaiting task can resume.
@@ -17018,6 +17817,14 @@ typedef enum ecs_script_task_status_t {
     EcsScriptTaskError,      /**< Task encountered an error. */
     EcsScriptTaskCancelled   /**< Task was cancelled. */
 } ecs_script_task_status_t;
+
+/** Script future status. */
+typedef enum ecs_script_future_status_t {
+    EcsScriptFuturePending,   /**< Future hasn't been completed yet. */
+    EcsScriptFutureResolved,  /**< Future was resolved with a value. */
+    EcsScriptFutureRejected,  /**< Future was rejected with an error. */
+    EcsScriptFutureCancelled  /**< Future was cancelled. */
+} ecs_script_future_status_t;
 
 /** Script task loop mode. */
 typedef enum ecs_script_task_loop_t {
@@ -17144,7 +17951,7 @@ int32_t ecs_script_tasks_progress(
 
 /** Resolve future.
  * This operation completes a future with a result value. The value must be of
- * the return type of the async function, and is copied into the future. The
+ * the return type of the async function, and is copied into the future. An
  * awaiting task can afterwards be resumed with ecs_script_task_resume().
  *
  * This operation is threadsafe and may be called from a different thread than
@@ -17211,20 +18018,75 @@ int ecs_script_future_reject_id(
     ecs_entity_t error,
     const char *msg);
 
-/** Check if future is cancelled.
- * This operation returns whether a future was cancelled, which happens when
- * the awaiting task is cancelled or freed. Async functions that do work over
- * multiple frames or on other threads can use this to detect that the result
- * is no longer needed.
+/** Get future status.
+ * This operation returns whether a future is pending, resolved, rejected or
+ * cancelled. Applications that call ecs_async_function_call() can use it to
+ * poll for completion. Async functions can use it to detect that the result is
+ * no longer needed because the future was cancelled.
  *
  * This operation is threadsafe.
  *
  * @param future The future.
- * @return True if the future is cancelled.
+ * @return The future status.
  */
 FLECS_API
-bool ecs_script_future_is_cancelled(
+ecs_script_future_status_t ecs_script_future_status(
     const ecs_script_future_t *future);
+
+/** Get future value.
+ * This operation returns the value a future was resolved with. The value is
+ * owned by the future, and is valid until the future is released.
+ *
+ * This operation is threadsafe.
+ *
+ * @param future The future.
+ * @return The result value, or NULL if the future was not resolved.
+ */
+FLECS_API
+const ecs_value_t* ecs_script_future_get_value(
+    const ecs_script_future_t *future);
+
+/** Get future error.
+ * This operation returns the error message a future was rejected with. The
+ * message is owned by the future, and is valid until the future is released.
+ *
+ * This operation is threadsafe.
+ *
+ * @param future The future.
+ * @return The error message, or NULL if the future was not rejected.
+ */
+FLECS_API
+const char* ecs_script_future_get_error(
+    const ecs_script_future_t *future);
+
+/** Get future error id.
+ * This operation returns the error identifier a future was rejected with (see
+ * ecs_script_future_reject_id()).
+ *
+ * This operation is threadsafe.
+ *
+ * @param future The future.
+ * @return The error identifier, or 0 if the future was not rejected or was
+ *         rejected without an error identifier.
+ */
+FLECS_API
+ecs_entity_t ecs_script_future_get_error_id(
+    const ecs_script_future_t *future);
+
+/** Cancel future.
+ * This operation cancels a pending future and invokes the cancel callback of
+ * the async function (if provided). A cancelled future can no longer be
+ * resolved or rejected. Cancelling a future that already completed has no
+ * effect.
+ *
+ * Cancelling a future does not release it. Futures awaited by a task are
+ * cancelled when the task is cancelled or freed.
+ *
+ * @param future The future.
+ */
+FLECS_API
+void ecs_script_future_cancel(
+    ecs_script_future_t *future);
 
 /** Increase future refcount.
  * This operation increases the refcount of a future, which allows an async
@@ -17232,7 +18094,9 @@ bool ecs_script_future_is_cancelled(
  * this operation must be matched with a call to ecs_script_future_release().
  *
  * A future passed to an async function callback is already retained on behalf
- * of the callback, and must be released after the future is completed.
+ * of the callback, and must be released after the future is completed. A
+ * future returned by ecs_async_function_call() is retained on behalf of the
+ * application.
  *
  * This operation is threadsafe.
  *
@@ -17282,7 +18146,7 @@ FLECS_API
 void* ecs_script_future_get_ctx(
     const ecs_script_future_t *future);
 
-/** Used with ecs_async_function_init(). */
+/** Used with ecs_async_function_init() and ecs_async_method_init(). */
 typedef struct ecs_async_function_desc_t {
     /** Function name. */
     const char *name;
@@ -17309,14 +18173,13 @@ typedef struct ecs_async_function_desc_t {
 } ecs_async_function_desc_t;
 
 /** Create new async function.
- * This operation creates a new async function that can be called from a
- * script. Async functions do not return their result directly, but instead
- * receive a future that can be completed at a later point in time (see
- * ecs_script_future_resolve()).
+ * This operation creates a new async function. Async functions do not return
+ * their result directly, but instead receive a future that can be completed
+ * at a later point in time (see ecs_script_future_resolve()).
  *
- * Async function calls must be prefixed with the await keyword in scripts, and
- * can only be used by scripts that are evaluated as a task (see
- * ecs_script_task_new()).
+ * Scripts call async functions with the await keyword, which can only be used
+ * by scripts that are evaluated as a task (see ecs_script_task_new()). C code
+ * calls async functions with ecs_async_function_call().
  *
  * @param world The world.
  * @param desc Async function init parameters.
@@ -17329,6 +18192,48 @@ ecs_entity_t ecs_async_function_init(
 
 #define ecs_async_function(world, ...)\
     ecs_async_function_init(world, &(ecs_async_function_desc_t)__VA_ARGS__)
+
+/** Create new async method.
+ * Like ecs_async_function_init(), but callable on instances of the type set as
+ * parent. The callback receives the instance as argv[0].
+ *
+ * @param world The world.
+ * @param desc Async method init parameters.
+ * @return The method, or 0 if failed.
+ */
+FLECS_API
+ecs_entity_t ecs_async_method_init(
+    ecs_world_t *world,
+    const ecs_async_function_desc_t *desc);
+
+#define ecs_async_method(world, ...)\
+    ecs_async_method_init(world, &(ecs_async_function_desc_t)__VA_ARGS__)
+
+/** Call async function.
+ * This operation calls an async function from C. The function callback
+ * receives a new future, which is also returned to the application. Use
+ * ecs_script_future_status() to check whether the call completed, and
+ * ecs_script_future_get_value() or ecs_script_future_get_error() to get the
+ * result.
+ *
+ * The returned future must be released with ecs_script_future_release(). To
+ * abort a call that is still pending, use ecs_script_future_cancel().
+ *
+ * Arguments must match the function parameters, and are only valid during the
+ * callback. Async functions that need arguments later on must copy them.
+ *
+ * @param world The world.
+ * @param function The async function.
+ * @param argc The number of arguments.
+ * @param argv The arguments.
+ * @return The future, or NULL if the call failed.
+ */
+FLECS_API
+ecs_script_future_t* ecs_async_function_call(
+    ecs_world_t *world,
+    ecs_entity_t function,
+    int32_t argc,
+    const ecs_value_t *argv);
 
 #ifdef __cplusplus
 }
@@ -17373,6 +18278,8 @@ struct ecs_script_function_t {
     void *ctx;
     void *binding_ctx;
     ecs_ctx_free_t binding_ctx_free;
+    bool is_event;
+    bool is_mut;
 };
 
 /** Function component.
@@ -17982,6 +18889,23 @@ int ecs_script_reload(
     ecs_entity_t script,
     const char *code);
 
+/** Undo the last change to the code of a managed script.
+ * Each time the code of a managed script is replaced with different code (for
+ * example by ecs_script_update() or ecs_script_reload()), the previous code is
+ * added to the undo history of the script (see EcsScript::undo). This operation
+ * removes the most recent version from the undo history and reloads the
+ * script with it. The undo history holds up to FLECS_SCRIPT_UNDO_MAX versions.
+ *
+ * @param world The world.
+ * @param script The script entity.
+ * @return Zero if success, non-zero if the history is empty or the reload
+ *   failed.
+ */
+FLECS_API
+int ecs_script_undo(
+    ecs_world_t *world,
+    ecs_entity_t script);
+
 /** Clear all entities associated with script.
  *
  * @param world The world.
@@ -18022,8 +18946,9 @@ int ecs_script_from_scene(
     ecs_entity_t script);
 
 /** Save the code of a managed script to the file it was loaded from.
- * This operation writes EcsScript::code to EcsScript::filename. When the
- * script was not loaded from a file the operation does nothing.
+ * This operation writes EcsScript::code to EcsScript::filename, and updates
+ * EcsScript::saved_code. When the script was not loaded from a file the
+ * operation does nothing.
  *
  * @param world The world.
  * @param script The script entity.
@@ -18251,6 +19176,12 @@ typedef struct ecs_expr_eval_desc_t {
     /** Allow for unresolved identifiers when parsing. Useful when entities can
      * be created in between parsing and evaluating. */
     bool allow_unresolved_identifiers;
+
+    /** When the expression is an initializer, only assign the members that
+     * the initializer sets. Other members keep the value they had in the
+     * output value, the same as a partial component assignment in a script
+     * ("Position = {x: 10}"). */
+    bool partial;
 
     ecs_script_runtime_t *runtime;   /**< Reusable runtime (optional). */
 
@@ -18598,7 +19529,8 @@ typedef struct ecs_function_desc_t {
     /** Function parameters. */
     ecs_script_parameter_t params[FLECS_SCRIPT_FUNCTION_ARGS_MAX];
 
-    /** Function return type. */
+    /** Function return type. Set to 0 for functions that do not return a
+     * value. Functions without a return value cannot be used in expressions. */
     ecs_entity_t return_type;
 
     /** Function implementation. */
@@ -18655,6 +19587,8 @@ typedef struct ecs_function_desc_t {
 
     /** Context passed to function implementation. */
     void *ctx;
+
+    bool is_mut;
 } ecs_function_desc_t;
 
 /** Create new function.
@@ -18775,6 +19709,26 @@ int ecs_ptr_to_str_buf(
     const void *data,
     ecs_strbuf_t *buf);
 
+/** Serialize a type to script.
+ * This operation returns script code that declares the type with the struct,
+ * enum, bitmask, vector, array or map declaration syntax. User-defined types
+ * that the type depends on (types that are not stored in the flecs scope) are
+ * declared first. Types that are stored in the scope of another entity are
+ * declared in an entity scope for each parent. Running the returned code in a
+ * world without the types recreates them.
+ *
+ * Primitive and opaque types cannot be declared by a script. The operation
+ * fails when the type, or a user-defined type it depends on, is of such a kind.
+ *
+ * @param world The world.
+ * @param type The type to serialize.
+ * @return The script code, or NULL if failed. Must be freed with ecs_os_free().
+ */
+FLECS_API
+char* ecs_type_to_script(
+    const ecs_world_t *world,
+    ecs_entity_t type);
+
 typedef struct ecs_expr_node_t ecs_expr_node_t; 
 
 /** Script module import function.
@@ -18828,6 +19782,7 @@ extern "C" {
  */
 
 FLECS_API extern const ecs_entity_t ecs_id(EcsDocDescription); /**< Component ID for EcsDocDescription. */
+FLECS_API extern const ecs_entity_t ecs_id(EcsDocSourceLocation); /**< Component ID for EcsDocSourceLocation. */
 
 /** Tag for adding a UUID to entities. 
  * Added to an entity as (EcsDocDescription, EcsUuid) by ecs_doc_set_uuid().
@@ -18865,6 +19820,15 @@ FLECS_API extern const ecs_entity_t EcsDocColor;
 typedef struct EcsDocDescription {
     char *value;           /**< Description value. */
 } EcsDocDescription;
+
+/** Component that stores the location in the source code where an entity 
+ * (such as a system, observer, query or component) is defined.
+ * Added to an entity by ecs_doc_set_source_location().
+ */
+typedef struct EcsDocSourceLocation {
+    char *file;            /**< Source file. */
+    int32_t line;          /**< Line in source file (0 if unknown). */
+} EcsDocSourceLocation;
 
 /** Add UUID to entity.
  * Associate entity with an (external) UUID.
@@ -18965,6 +19929,46 @@ void ecs_doc_set_color(
     ecs_world_t *world,
     ecs_entity_t entity,
     const char *color);
+
+/** Add source location to entity.
+ * Associates an entity with the location in the source code where it is 
+ * defined, which makes it easier to refer back to the code that created a 
+ * system, observer, query, component, etc. If file is NULL, the source 
+ * location is removed from the entity.
+ *
+ * @param world The world.
+ * @param entity The entity to which to add the source location.
+ * @param file The source file.
+ * @param line The line in the source file.
+ *
+ * @see ecs_doc_get_source_location()
+ * @see ecs_doc_set_source_location_here()
+ * @see flecs::doc::set_source_location()
+ * @see flecs::entity_builder::set_doc_source_location()
+ */
+FLECS_API
+void ecs_doc_set_source_location(
+    ecs_world_t *world,
+    ecs_entity_t entity,
+    const char *file,
+    int32_t line);
+
+/** Add the current source location to entity.
+ * Convenience macro that calls ecs_doc_set_source_location() with the file 
+ * and line of the code that invokes the macro.
+ *
+ * Example:
+ *
+ * @code
+ * ECS_SYSTEM(world, Move, EcsOnUpdate, Position, Velocity);
+ * ecs_doc_set_source_location_here(world, Move);
+ * @endcode
+ *
+ * @param world The world.
+ * @param entity The entity to which to add the source location.
+ */
+#define ecs_doc_set_source_location_here(world, entity)\
+    ecs_doc_set_source_location(world, entity, __FILE__, __LINE__)
 
 /** Get UUID from entity.
  * @param world The world.
@@ -19069,6 +20073,21 @@ const char* ecs_doc_get_color(
     const ecs_world_t *world,
     ecs_entity_t entity);
 
+/** Get source location from entity.
+ *
+ * @param world The world.
+ * @param entity The entity from which to get the source location.
+ * @return The source location, or NULL if the entity has none.
+ *
+ * @see ecs_doc_set_source_location()
+ * @see flecs::doc::get_source_location()
+ * @see flecs::entity_view::doc_source_location()
+ */
+FLECS_API
+const EcsDocSourceLocation* ecs_doc_get_source_location(
+    const ecs_world_t *world,
+    ecs_entity_t entity);
+
 /** Doc module import function.
  * Usage:
  * @code
@@ -19169,6 +20188,7 @@ FLECS_API extern const ecs_entity_t ecs_id(EcsStruct);          /**< ID for comp
 FLECS_API extern const ecs_entity_t ecs_id(EcsArray);           /**< ID for component that stores reflection data for an array type. */
 FLECS_API extern const ecs_entity_t ecs_id(EcsVector);          /**< ID for component that stores reflection data for a vector type. */
 FLECS_API extern const ecs_entity_t ecs_id(EcsMap);             /**< ID for component that stores reflection data for a map type. */
+FLECS_API extern const ecs_entity_t ecs_id(EcsValue);           /**< ID for component that stores reflection data for a value type. */
 FLECS_API extern const ecs_entity_t ecs_id(EcsOpaque);          /**< ID for component that stores reflection data for an opaque type. */
 FLECS_API extern const ecs_entity_t ecs_id(EcsUnit);            /**< ID for component that stores unit data. */
 FLECS_API extern const ecs_entity_t ecs_id(EcsUnitPrefix);      /**< ID for component that stores unit prefix data. */
@@ -19382,6 +20402,14 @@ typedef struct EcsMap {
     ecs_entity_t key_type; /**< Key type. Must be a primitive (other than string, f32 or f64), enum or bitmask type. */
     ecs_entity_t type;     /**< Value type. */
 } EcsMap;
+
+/** Component added to value type entities.
+ * A value type stores a value of a dynamic type. If type is set, the value
+ * type only accepts values of that type. If the type is a struct, the value
+ * type also accepts values of structs that derive from it. */
+typedef struct EcsValue {
+    ecs_entity_t type; /**< Type constraint (optional). */
+} EcsValue;
 
 /* Opaque type support */
 
@@ -20326,10 +21354,10 @@ int ecs_ptr_move_ctor(
     void* dst,
     void *src);
 
-/* Value utilities. A value is a value that holds a value of a dynamic
- * type. Values own the value they point to, and will invoke the correct
- * type hooks when a value is assigned, copied, moved or destructed. A value
- * must always hold a valid type and value. */
+/* Value utilities. A value holds a value of a dynamic type. Values own the
+ * value they point to, and will invoke the correct type hooks when a value is
+ * assigned, copied, moved or destructed. A value can be empty (no type and no
+ * value), hold a type and a value, or hold only a type (type-only value). */
 
 /** Assign value of specified type to value.
  * If the value already holds a value of a different type, the existing
@@ -20348,6 +21376,20 @@ void ecs_value_set(
     ecs_value_t *v,
     ecs_entity_t type,
     const void *ptr);
+
+/** Assign type to value without a value.
+ * This destructs the existing value (if any) and turns the value into a
+ * type-only value. A type of 0 makes the value empty.
+ *
+ * @param world The world.
+ * @param v The value to assign.
+ * @param type The type of the value.
+ */
+FLECS_API
+void ecs_value_set_type(
+    const ecs_world_t *world,
+    ecs_value_t *v,
+    ecs_entity_t type);
 
 /** Create new value with default constructed value of specified type.
  *
@@ -20606,6 +21648,39 @@ ecs_entity_t ecs_map_type_init(
     ecs_world_t *world,
     const ecs_map_desc_t *desc);
 
+/** Used with ecs_value_type_init(). */
+typedef struct ecs_value_type_desc_t {
+    ecs_entity_t entity;   /**< Existing entity to use for type (optional). */
+    ecs_entity_t type;     /**< Type constraint (optional). */
+} ecs_value_type_desc_t;
+
+/** Create a new value type.
+ * A value type stores values of type ecs_value_t. If a type constraint is
+ * provided, values must be of the constraint type. If the constraint is a
+ * struct, values may also be of a struct type that derives from it.
+ *
+ * @param world The world.
+ * @param desc The type descriptor.
+ * @return The new type, 0 if failed.
+ */
+FLECS_API
+ecs_entity_t ecs_value_type_init(
+    ecs_world_t *world,
+    const ecs_value_type_desc_t *desc);
+
+/** Test if value type accepts a type.
+ *
+ * @param world The world.
+ * @param value_type The value type.
+ * @param type The type to test.
+ * @return Whether values of type can be assigned to the value type.
+ */
+FLECS_API
+bool ecs_value_type_accepts(
+    const ecs_world_t *world,
+    ecs_entity_t value_type,
+    ecs_entity_t type);
+
 /** Used with ecs_struct_init(). */
 typedef struct ecs_struct_desc_t {
     ecs_entity_t entity; /**< Existing entity to use for type (optional). */
@@ -20796,6 +21871,10 @@ ecs_entity_t ecs_quantity_init(
 /** Create a map type. */
 #define ecs_map_type(world, ...)\
     ecs_map_type_init(world, &(ecs_map_desc_t) __VA_ARGS__ )
+
+/** Create a value type. */
+#define ecs_value_type(world, ...)\
+    ecs_value_type_init(world, &(ecs_value_type_desc_t) __VA_ARGS__ )
 
 /** Create an opaque type. */
 #define ecs_opaque(world, ...)\
@@ -21437,6 +22516,7 @@ ecs_member_t* ecs_cpp_last_member(
 
 // STL includes
 #include <type_traits>
+#include <functional> // std::is_bind_expression
 
 /**
  * @defgroup cpp C++ API
@@ -21672,9 +22752,11 @@ static const flecs::entity_t CanToggle = EcsCanToggle;
 
 /** OnInstantiate trait. */
 static const flecs::entity_t OnInstantiate = EcsOnInstantiate;
+/** OnInstantiateChildren trait. */
+static const flecs::entity_t OnInstantiateChildren = EcsOnInstantiateChildren;
 #ifdef FLECS_PREFAB
-/** Override trait. */
-static const flecs::entity_t Override = EcsOverride;
+/** Copy trait. */
+static const flecs::entity_t Copy = EcsCopy;
 /** Inherit trait. */
 static const flecs::entity_t Inherit = EcsInherit;
 #endif
@@ -22841,15 +23923,28 @@ template <typename ClassType, typename ReturnType, typename... Args>
 struct function_traits_impl<ReturnType(ClassType::*)(Args...) const volatile&&>
     : function_traits_defs<ReturnType, Args...> {};
 
-/** @private Primary template for function_traits_no_cv. */
+/** @private Primary template for function_traits_call_op. */
 template <typename T, typename V = void>
-struct function_traits_no_cv
+struct function_traits_call_op
     : function_traits_impl<T> {};
 
 /** @private Specialization for callable objects with operator(). */
 template <typename T>
-struct function_traits_no_cv<T, decltype((void)&T::operator())>
+struct function_traits_call_op<T, std::void_t<decltype(&T::operator())>>
     : function_traits_impl<decltype(&T::operator())> {};
+
+/** @private Primary template for function_traits_no_cv. */
+template <typename T, bool = std::is_bind_expression<T>::value>
+struct function_traits_no_cv
+    : function_traits_call_op<T> {};
+
+/** @private Specialization for std::bind objects. Their operator() is an
+ * overloaded template, so its signature cannot be deduced. Taking the address
+ * of it is not reliably SFINAE-friendly (e.g. on MSVC), so it is never
+ * attempted for bind expressions. */
+template <typename T>
+struct function_traits_no_cv<T, true>
+    : function_traits_impl<T> {};
 
 /** @private Front-facing template that decays T before extracting traits. */
 template <typename T>
@@ -23420,6 +24515,9 @@ namespace doc {
 /** flecs.doc.Description component. */
 using Description = EcsDocDescription;
 
+/** flecs.doc.SourceLocation component. */
+using SourceLocation = EcsDocSourceLocation;
+
 /** flecs.doc.Uuid component. */
 static const flecs::entity_t Uuid = EcsDocUuid;
 
@@ -23524,6 +24622,7 @@ using MemberRanges = EcsMemberRanges;
 using Struct = EcsStruct;
 using Array = EcsArray;
 using Vector = EcsVector;
+using Value = EcsValue;
 using Unit = EcsUnit;
 
 /** Base type for bitmasks. */
@@ -24833,7 +25932,7 @@ struct function_builder {
     function_builder& param(const char *name, flecs::entity_t type) {
         ecs_assert(param_count_ < FLECS_SCRIPT_FUNCTION_ARGS_MAX - is_method_,
             ECS_INVALID_PARAMETER, "too many function parameters");
-        desc_.params[param_count_++] = {name, type};
+        desc_.params[param_count_++] = {name, type, false, nullptr};
         return *this;
     }
 
@@ -25645,8 +26744,18 @@ template <typename... T>
 using value_type_t = typename value_type<T...>::type;
 
 template <typename... T, typename A>
+decltype(auto) value_cast(A&& value) {
+    if constexpr (sizeof...(T) == 0 || is_same_v<decay_t<A>, value_type_t<T...>>) {
+        return FLECS_FWD(value);
+    } else {
+        value_type_t<T...> result = FLECS_FWD(value);
+        return result;
+    }
+}
+
+template <typename... T, typename A>
 auto value_id(world_t *world, const A&) {
-    if constexpr (sizeof...(T)) {
+    if constexpr (sizeof...(T) != 0) {
         return make_id<T...>(world);
     } else {
         return make_id<A>(world);
@@ -25684,8 +26793,9 @@ bool has_component(world_t *world, flecs::entity_t entity, Id id) {
     }
     if constexpr (Id::sparse && is_enum_v<typename Id::type>) {
         return ecs_has_pair(world, entity, id.id, flecs::Wildcard);
+    } else {
+        return false;
     }
-    return false;
 }
 
 template <bool Mutable, bool Required, bool Ensure = false, typename Id>
@@ -25879,19 +26989,9 @@ inline void set(world_t *world, flecs::entity_t entity, T&& value, flecs::id_t i
     _::write_component<ecs_cpp_set>(world, entity, FLECS_FWD(value), id);
 }
 
-template <typename T>
-inline void set(world_t *world, flecs::entity_t entity, const T& value, flecs::id_t id) {
-    _::write_component<ecs_cpp_set>(world, entity, value, id);
-}
-
 template <typename T, typename A>
 inline void set(world_t *world, entity_t entity, A&& value) {
-    flecs::set(world, entity, FLECS_FWD(value), _::type<T>::id(world));
-}
-
-template <typename T, typename A>
-inline void set(world_t *world, entity_t entity, const A& value) {
-    flecs::set(world, entity, value, _::type<T>::id(world));
+    flecs::set(world, entity, _::value_cast<T>(FLECS_FWD(value)), _::type<T>::id(world));
 }
 
 template <typename T>
@@ -25899,19 +26999,9 @@ inline void assign(world_t *world, flecs::entity_t entity, T&& value, flecs::id_
     _::write_component<ecs_cpp_assign>(world, entity, FLECS_FWD(value), id);
 }
 
-template <typename T>
-inline void assign(world_t *world, flecs::entity_t entity, const T& value, flecs::id_t id) {
-    _::write_component<ecs_cpp_assign>(world, entity, value, id);
-}
-
 template <typename T, typename A>
 inline void assign(world_t *world, entity_t entity, A&& value) {
-    flecs::assign(world, entity, FLECS_FWD(value), _::type<T>::id(world));
-}
-
-template <typename T, typename A>
-inline void assign(world_t *world, entity_t entity, const A& value) {
-    flecs::assign(world, entity, value, _::type<T>::id(world));
+    flecs::assign(world, entity, _::value_cast<T>(FLECS_FWD(value)), _::type<T>::id(world));
 }
 
 /** Emplace a component value, constructing it in place.
@@ -26353,19 +27443,13 @@ struct world {
     template <typename... T, typename A = _::value_type_t<T...>, if_not_t<is_callable<A>::value> = 0>
     void set(A&& value) const {
         auto id = _::value_id<T...>(world_, value);
-        flecs::set(world_, id.owner(world_), FLECS_FWD(value), id.id);
-    }
-
-    template <typename... T, typename A = _::value_type_t<T...>, if_not_t<is_callable<A>::value> = 0>
-    void set(const A& value) const {
-        auto id = _::value_id<T...>(world_, value);
-        flecs::set(world_, id.owner(world_), value, id.id);
+        flecs::set(world_, id.owner(world_), _::value_cast<T...>(FLECS_FWD(value)), id.id);
     }
 
     template <typename First, typename Second>
     void set(Second second, First&& value) const {
         auto id = _::make_id<First>(world_, second);
-        flecs::set(world_, id.owner(world_), value, id.id);
+        flecs::set(world_, id.owner(world_), FLECS_FWD(value), id.id);
     }
 
     template <typename First, typename Second>
@@ -27583,7 +28667,7 @@ struct untyped_field {
         ecs_assert(!is_shared_ || !index, ECS_INVALID_PARAMETER,
             "invalid usage of [] operator for shared component field");
         ecs_assert(index < count_, ECS_COLUMN_INDEX_OUT_OF_RANGE,
-            "index %d out of range for field", index);
+            "index %d out of range for field", static_cast<int>(index));
         return ECS_OFFSET(data_, size_ * index);
     }
 
@@ -28363,6 +29447,14 @@ struct untyped_ref {
         return ecs_ref_get_id(world_, &ref_, id_);
     }
 
+    /** Signal that the component value has been modified.
+     *
+     * @param world The world or stage to use (defaults to the ref's world).
+     */
+    void modified(world_t *world = nullptr) {
+        ecs_ref_modified_id(world ? world : world_, &ref_, id_);
+    }
+
     /** Check if the reference has a valid component value. */
     bool has() {
         return !!try_get();
@@ -28828,11 +29920,10 @@ struct entity_view : public id {
             return;
         }
 
-        flecs::world world(world_);
-
         ecs_iter_t it = ecs_children_w_rel(world_, rel, id_);
+        _::each_delegate<Func&> delegate(func);
         while (ecs_children_next(&it)) {
-            _::each_delegate<Func>(FLECS_MOV(func)).invoke(&it);
+            delegate.invoke(&it);
         }
     }
 
@@ -28848,7 +29939,7 @@ struct entity_view : public id {
      */
     template <typename Rel, typename Func>
     void children(Func&& func) const {
-        children(_::type<Rel>::id(world_), FLECS_MOV(func));
+        children(_::type<Rel>::id(world_), FLECS_FWD(func));
     }
 
     /** Iterate children for an entity.
@@ -28864,7 +29955,7 @@ struct entity_view : public id {
      */
     template <typename Func>
     void children(Func&& func) const {
-        children(flecs::ChildOf, FLECS_MOV(func));
+        children(flecs::ChildOf, FLECS_FWD(func));
     }
 
     template <typename... T, typename... Args>
@@ -29106,18 +30197,18 @@ struct entity_view : public id {
      * @param stage The current stage.
      * @return An entity handle that allows for mutations in the current stage.
      */
-    flecs::entity mut(const flecs::world& stage) const;
+    flecs::entity stage(const flecs::world& stage) const;
 
-    /** Same as mut(world), but for an iterator.
+    /** Same as stage(world), but for an iterator.
      * This operation allows for the construction of a mutable entity handle
      * from an iterator.
      *
      * @param it An iterator that contains a reference to the world or stage.
      * @return An entity handle that allows for mutations in the current stage.
      */
-    flecs::entity mut(const flecs::iter& it) const;
+    flecs::entity stage(const flecs::iter& it) const;
 
-    /** Same as mut(world), but for an entity.
+    /** Same as stage(world), but for an entity.
      * This operation allows for the construction of a mutable entity handle
      * from another entity. This is useful in each() functions, which only 
      * provide a handle to the entity being iterated over.
@@ -29125,7 +30216,16 @@ struct entity_view : public id {
      * @param e Another mutable entity.
      * @return An entity handle that allows for mutations in the current stage.
      */
-    flecs::entity mut(const flecs::entity_view& e) const;
+    flecs::entity stage(const flecs::entity_view& e) const;
+
+    /** Same as stage(world), but for the default stage.
+     * If the entity handle already uses a stage, the returned handle uses the
+     * same stage. Otherwise the returned handle uses the default stage
+     * (stage 0) of the world.
+     *
+     * @return An entity handle that allows for mutations in the stage.
+     */
+    flecs::entity stage() const;
 
 #   ifdef FLECS_JSON
 
@@ -29218,6 +30318,19 @@ const char* doc_color() const {
  */
 const char* doc_uuid() const {
     return ecs_doc_get_uuid(world_, id_);
+}
+
+/** Get source location.
+ *
+ * @see ecs_doc_get_source_location()
+ * @see flecs::doc::get_source_location()
+ * @see flecs::entity_builder::set_doc_source_location()
+ *
+ * @memberof flecs::entity_view
+ * @ingroup cpp_addons_doc
+ */
+const flecs::doc::SourceLocation* doc_source_location() const {
+    return ecs_doc_get_source_location(world_, id_);
 }
 
 #   endif
@@ -29540,15 +30653,7 @@ struct entity_builder : entity_view {
     const Self& set_auto_override(A&& value) const {
         auto id = _::value_id<T...>(this->world_, value);
         this->auto_override(id.id);
-        flecs::set(this->world_, this->id_, FLECS_FWD(value), id.id);
-        return to_base();
-    }
-
-    template <typename... T, typename A = _::value_type_t<T...>>
-    const Self& set_auto_override(const A& value) const {
-        auto id = _::value_id<T...>(this->world_, value);
-        this->auto_override(id.id);
-        flecs::set(this->world_, this->id_, value, id.id);
+        flecs::set(this->world_, this->id_, _::value_cast<T...>(FLECS_FWD(value)), id.id);
         return to_base();
     }
 
@@ -29724,14 +30829,7 @@ struct entity_builder : entity_view {
     template <typename... T, typename A = _::value_type_t<T...>>
     const Self& set(A&& value) const {
         auto id = _::value_id<T...>(this->world_, value);
-        flecs::set(this->world_, this->id_, FLECS_FWD(value), id.id);
-        return to_base();
-    }
-
-    template <typename... T, typename A = _::value_type_t<T...>>
-    const Self& set(const A& value) const {
-        auto id = _::value_id<T...>(this->world_, value);
-        flecs::set(this->world_, this->id_, value, id.id);
+        flecs::set(this->world_, this->id_, _::value_cast<T...>(FLECS_FWD(value)), id.id);
         return to_base();
     }
 
@@ -29772,14 +30870,7 @@ struct entity_builder : entity_view {
     template <typename... T, typename A = _::value_type_t<T...>>
     const Self& assign(A&& value) const {
         auto id = _::value_id<T...>(this->world_, value);
-        flecs::assign(this->world_, this->id_, FLECS_FWD(value), id.id);
-        return to_base();
-    }
-
-    template <typename... T, typename A = _::value_type_t<T...>>
-    const Self& assign(const A& value) const {
-        auto id = _::value_id<T...>(this->world_, value);
-        flecs::assign(this->world_, this->id_, value, id.id);
+        flecs::assign(this->world_, this->id_, _::value_cast<T...>(FLECS_FWD(value)), id.id);
         return to_base();
     }
 
@@ -29975,6 +31066,31 @@ const Self& set_doc_color(const char *color) const {
  */
 const Self& set_doc_uuid(const char *uuid) const {
     ecs_doc_set_uuid(world_, id_, uuid);
+    return to_base();
+}
+
+/** Set source location.
+ * This adds `flecs.doc.SourceLocation` to the entity, which makes it easier to
+ * refer back to the code where the entity (system, observer, query, ...) is
+ * defined.
+ *
+ * Example:
+ *
+ * @code
+ * world.system<Position>("Move")
+ *   .each([](Position& p) { })
+ *   .set_doc_source_location(__FILE__, __LINE__);
+ * @endcode
+ *
+ * @see ecs_doc_set_source_location()
+ * @see flecs::doc::set_source_location()
+ * @see flecs::entity_view::doc_source_location()
+ *
+ * @memberof flecs::entity_builder
+ * @ingroup cpp_addons_doc
+ */
+const Self& set_doc_source_location(const char *file, int32_t line) const {
+    ecs_doc_set_source_location(world_, id_, file, line);
     return to_base();
 }
 
@@ -30578,8 +31694,6 @@ private:
     }
 };
 
-struct delegate { };
-
 template <typename T, bool Ref = false>
 struct each_field {
     const flecs::iter_t *iter_;
@@ -30635,7 +31749,7 @@ struct each_field {
 
 // Type that handles passing components to each callbacks.
 template <typename Func, typename ... Components>
-struct each_delegate : public delegate {
+struct each_delegate {
     using Terms = typename field_ptrs<Components ...>::array;
 
     template < if_not_t< is_same< decay_t<Func>, decay_t<Func>& >::value > = 0>
@@ -30771,7 +31885,7 @@ public:
 };
 
 template <typename Func, typename T>
-struct validate_delegate : public delegate {
+struct validate_delegate {
     template < if_not_t< is_same< decay_t<Func>, decay_t<Func>& >::value > = 0>
     explicit validate_delegate(Func&& func) noexcept
         : func_(FLECS_MOV(func)) { }
@@ -30808,7 +31922,7 @@ struct find_delegate : each_delegate<Func, Components...> {
 ////////////////////////////////////////////////////////////////////////////////
 
 template <typename Func>
-struct run_delegate : delegate {
+struct run_delegate {
     template < if_not_t< is_same< decay_t<Func>, decay_t<Func>& >::value > = 0>
     explicit run_delegate(Func&& func) noexcept 
         : func_(FLECS_MOV(func)) { }
@@ -30840,7 +31954,7 @@ struct run_delegate : delegate {
 ////////////////////////////////////////////////////////////////////////////////
 
 template <typename Func, typename Event = void>
-struct entity_observer_delegate : delegate {
+struct entity_observer_delegate {
     template <typename F>
     explicit entity_observer_delegate(F&& func) noexcept
         : func_(FLECS_FWD(func)) { }
@@ -30891,7 +32005,7 @@ struct entity_with_delegate_impl<arg_list<Args...>> {
         for (auto id : ids) {
             int32_t column = ecs_table_get_column_index(real_world, table, id);
             void *ptr = column == -1 ? ecs_get_mut_id(world, entity, id) :
-                ecs_record_get_by_column(record, column, 0);
+                flecs_entity_get_column(record, column, 0);
             if (!ptr) {
                 return false;
             }
@@ -30902,7 +32016,7 @@ struct entity_with_delegate_impl<arg_list<Args...>> {
 
     template <typename Func>
     static bool invoke_get(world_t *world, entity_t entity, const Func& func) {
-        ecs_record_t *record = ecs_record_find(world, entity);
+        ecs_record_t *record = flecs_entities_get(ecs_get_world(world), entity);
         if (!record || !record->table) {
             return false;
         }
@@ -30925,7 +32039,7 @@ struct entity_with_delegate_impl<arg_list<Args...>> {
         ecs_table_t *table = nullptr;
         if (!ecs_is_stage(world)) {
             ecs_assert(flecs_poly_is(world, ecs_world_t), ECS_INVALID_PARAMETER, nullptr);
-            ecs_record_t *record = ecs_record_find(world, entity);
+            ecs_record_t *record = flecs_entities_get(world, entity);
             ecs_assert(record != nullptr, ECS_INVALID_PARAMETER, nullptr);
             flecs_add_ids(world, entity, ids.ptr(), static_cast<int32_t>(sizeof...(Args)));
             table = record->table;
@@ -30986,6 +32100,22 @@ struct each_callback_args<arg_list<First, Second, Args...>,
     if_t<is_same<decay_t<First>, flecs::iter>::value>, Normalize> {
     using type = typename each_normalize_args<arg_list<Args...>, Normalize>::type;
 };
+
+/** Get the argument list of an each-callback. Callables for which the
+ * signature cannot be deduced (such as std::bind objects) have no component
+ * arguments. */
+template <typename Func, bool = is_callable<Func>::value>
+struct each_callback_arg_list {
+    using type = arg_list<>;
+};
+
+template <typename Func>
+struct each_callback_arg_list<Func, true> {
+    using type = arg_list_t<Func>;
+};
+
+template <typename Func>
+using each_callback_arg_list_t = typename each_callback_arg_list<Func>::type;
 
 template <typename Delegate, ecs_iter_action_t Action, bool Run,
     typename Desc, typename Func>
@@ -31244,7 +32374,7 @@ struct type_impl {
                 flecs::on_instantiate_trait<T>::value;
 #ifdef FLECS_PREFAB
             if constexpr (policy == flecs::on_instantiate::override) {
-                ecs_add_pair(world, c, flecs::OnInstantiate, flecs::Override);
+                ecs_add_pair(world, c, flecs::OnInstantiate, flecs::Copy);
             }
             if constexpr (policy == flecs::on_instantiate::inherit) {
                 ecs_add_pair(world, c, flecs::OnInstantiate, flecs::Inherit);
@@ -32089,7 +33219,7 @@ private:
                 continue;
             }
 
-            const ecs_record_t *r = ecs_record_find(world_, e);
+            const ecs_record_t *r = flecs_entities_get(world_, e);
             if (flecs_table_flags(r->table) &
                 (EcsTableNotQueryable|EcsTableIsPrefab|EcsTableIsDisabled))
             {
@@ -32283,7 +33413,7 @@ struct table {
     }
 
     /** Get the table count. */
-    int32_t count() const {
+    virtual int32_t count() const {
         return ecs_table_count(table_);
     }
 
@@ -32293,7 +33423,7 @@ struct table {
     }
 
     /** Get the array of entity IDs. */
-    const flecs::entity_t* entities() const {
+    virtual const flecs::entity_t* entities() const {
         return ecs_table_entities(table_);
     }
 
@@ -32416,6 +33546,10 @@ private:
     template <bool Required, typename Id>
     typename Id::type* get_ptr(Id id) const {
         int32_t index = column_index(id.id);
+        if constexpr (Required) {
+            ecs_assert(index != -1, ECS_INVALID_OPERATION,
+                "invalid get: table does not have component (use try_get())");
+        }
         if (index == -1) {
             return nullptr;
         }
@@ -32462,8 +33596,13 @@ struct table_range : table {
     }
 
     /** Get the number of entities in the range. */
-    int32_t count() const {
+    int32_t count() const override {
         return count_;
+    }
+
+    const flecs::entity_t* entities() const override {
+        const flecs::entity_t *result = ecs_table_entities(table_);
+        return result ? &result[offset_] : nullptr;
     }
 
     /** Get a pointer to the component array by column index.
@@ -32518,8 +33657,9 @@ struct iterable {
     void each(Func&& func) const {
         ecs_iter_t it = this->get_iter(nullptr);
         ecs_iter_next_action_t next = this->next_action();
+        _::each_delegate<Func&, Components...> delegate(func);
         while (next(&it)) {
-            _::each_delegate<Func, Components...>(func).invoke(&it);
+            delegate.invoke(&it);
         }
     }
 
@@ -32547,9 +33687,10 @@ struct iterable {
         ecs_iter_t it = this->get_iter(nullptr);
         ecs_iter_next_action_t next = this->next_action();
 
+        _::find_delegate<Func&, Components...> delegate(func);
         flecs::entity result;
         while (!result && next(&it)) {
-            result = _::find_delegate<Func, Components...>(func).invoke(&it);
+            result = delegate.invoke(&it);
         }
 
         if (result) {
@@ -33053,22 +34194,29 @@ inline flecs::entity entity_view::parent() const {
     return flecs::entity(world_, ecs_get_parent(world_, id_));
 }
 
-inline flecs::entity entity_view::mut(const flecs::world& stage) const {
+inline flecs::entity entity_view::stage(const flecs::world& stage) const {
     ecs_assert(!stage.is_readonly(), ECS_INVALID_PARAMETER, 
         "cannot use read-only world/stage to create mutable handle");
     return flecs::entity(id_).set_stage(stage.c_ptr());
 }
 
-inline flecs::entity entity_view::mut(const flecs::iter& it) const {
+inline flecs::entity entity_view::stage(const flecs::iter& it) const {
     ecs_assert(!it.stage().is_readonly(), ECS_INVALID_PARAMETER,
         "cannot use iterator created for read-only world/stage to create mutable handle");
     return flecs::entity(id_).set_stage(it.stage().c_ptr());
 }
 
-inline flecs::entity entity_view::mut(const flecs::entity_view& e) const {
+inline flecs::entity entity_view::stage(const flecs::entity_view& e) const {
     ecs_assert(!e.world().is_readonly(), ECS_INVALID_PARAMETER, 
         "cannot use entity created for read-only world/stage to create mutable handle");
     return flecs::entity(id_).set_stage(e.world_);
+}
+
+inline flecs::entity entity_view::stage() const {
+    if (ecs_is_stage(world_)) {
+        return flecs::entity(id_).set_stage(world_);
+    }
+    return flecs::entity(id_).set_stage(ecs_get_stage(world_, 0));
 }
 
 inline flecs::entity entity_view::set_stage(world_t *stage) {
@@ -33084,7 +34232,7 @@ inline flecs::table entity_view::table() const {
 }
 
 inline flecs::table_range entity_view::range() const {
-    ecs_record_t *r = ecs_record_find(world_, id_);
+    ecs_record_t *r = flecs_entities_get(ecs_get_world(world_), id_);
     if (r) {
         return flecs::table_range(world_, r->table, 
             ECS_RECORD_TO_ROW(r->row), 1);
@@ -33099,7 +34247,8 @@ void each_id(flecs::world_t *world, flecs::entity_t entity,
     flecs::id_t pattern, const Func& func)
 {
     auto real_world = const_cast<flecs::world_t*>(ecs_get_world(world));
-    const ecs_table_t *table = ecs_get_table(world, entity);
+    const ecs_record_t *r = flecs_entities_get(real_world, entity);
+    const ecs_table_t *table = r ? r->table : nullptr;
     const ecs_type_t *type = table ? ecs_table_get_type(table) : nullptr;
     if (type) {
         const auto ids = type->array;
@@ -33115,8 +34264,47 @@ void each_id(flecs::world_t *world, flecs::entity_t entity,
             func(id);
         }
     }
-    const ecs_record_t *r = ecs_record_find(real_world, entity);
     if (r && (r->row & EcsEntityHasDontFragment)) {
+        if constexpr (Match) {
+            if (ECS_IS_PAIR(pattern) &&
+                ECS_PAIR_FIRST(pattern) != EcsWildcard &&
+                ECS_PAIR_FIRST(pattern) != EcsAny)
+            {
+                auto rel_wc = ecs_pair(ECS_PAIR_FIRST(pattern), EcsWildcard);
+                if (!flecs_components_get(real_world, rel_wc) ||
+                    !(flecs_component_get_flags(real_world, rel_wc) &
+                        (EcsIdDontFragment|EcsIdMatchDontFragment)))
+                {
+                    return;
+                }
+            }
+
+            if (!ecs_id_is_wildcard(pattern)) {
+                if (ecs_owns_id(world, entity, pattern) &&
+                    (flecs_component_get_flags(real_world, pattern) &
+                        EcsIdDontFragment))
+                {
+                    func(flecs::id(world, pattern));
+                }
+                return;
+            }
+
+            auto cr = flecs_components_get(real_world, pattern);
+            if (ECS_PAIR_SECOND(pattern) == EcsWildcard &&
+                cr && flecs_component_get_sparse(cr))
+            {
+                int32_t i = flecs_component_get_targets(cr, entity).count;
+                while (i --) {
+                    auto tgts = flecs_component_get_targets(cr, entity);
+                    if (i < tgts.count) {
+                        func(flecs::id(world,
+                            ecs_pair(ECS_PAIR_FIRST(pattern), tgts.array[i])));
+                    }
+                }
+                return;
+            }
+        }
+
         for (auto cr = flecs_component_dont_fragment_first(real_world); cr;
             cr = flecs_component_dont_fragment_next(cr))
         {
@@ -33591,6 +34779,17 @@ protected:
         }
     }
 
+    void set_term(ecs_term_t *term, const term_builder_i& src) {
+        set_term(src.term_ ? term : nullptr);
+        if (!term_ || !src.term_ref_) {
+            this->term_ref_ = nullptr;
+        } else if (src.term_ref_ == &src.term_->first) {
+            this->term_ref_ = &term_->first;
+        } else if (src.term_ref_ == &src.term_->second) {
+            this->term_ref_ = &term_->second;
+        }
+    }
+
 private:
     Base& set_ref() {
         return *this;
@@ -33660,6 +34859,27 @@ struct term final : term_builder_i<term> {
     term(id_t first, id_t second) : term() {
         value.first.id = first;
         value.second.id = second;
+    }
+
+    term(const term& t)
+        : term_builder_i<term>(&value)
+        , value(t.value)
+        , world_(t.world_)
+    {
+        this->set_term(&value, t);
+    }
+
+    term(term&& t) noexcept : term(t) { }
+
+    term& operator=(const term& t) {
+        value = t.value;
+        world_ = t.world_;
+        this->set_term(&value, t);
+        return *this;
+    }
+
+    term& operator=(term&& t) noexcept {
+        return *this = t;
     }
 
     /** Reset the term to its default state. */
@@ -33759,7 +34979,10 @@ struct builder : IBuilder<Base, Components...> {
     }
 
     builder(const builder& other)
-        : IBase(&desc_, other.term_index_), desc_(other.desc_), world_(other.world_) { }
+        : IBase(&desc_, other.term_index_), desc_(other.desc_), world_(other.world_)
+    {
+        this->copy_term(other);
+    }
 
     builder(builder&& other) noexcept : builder(other) { }
 
@@ -33779,7 +35002,7 @@ struct builder : IBuilder<Base, Components...> {
     T run(Func&& func, Each&&... each_func) {
         using Delegate = run_delegate<decay_t<Func>>;
         set_callback<Delegate, Delegate::run, true>(desc_, FLECS_FWD(func));
-        if constexpr (sizeof...(Each)) {
+        if constexpr (sizeof...(Each) != 0) {
             return each(FLECS_FWD(each_func)...);
         } else {
             return build();
@@ -33835,7 +35058,6 @@ struct query_builder_i : term_builder_i<Base> {
     /** Construct from a query descriptor. */
     query_builder_i(ecs_query_desc_t *desc, int32_t term_index = 0)
         : term_index_(term_index)
-        , expr_count_(0)
         , desc_(desc) { }
 
     /** Set the query flags. */
@@ -33863,10 +35085,9 @@ struct query_builder_i : term_builder_i<Base> {
 
     /** Set the query expression string. */
     Base& expr(const char *expr) {
-        ecs_check(expr_count_ == 0, ECS_INVALID_OPERATION,
+        ecs_check(desc_->expr == nullptr, ECS_INVALID_OPERATION,
             "query_builder::expr() called more than once");
         desc_->expr = expr;
-        expr_count_ ++;
 
     error:
         return *this;
@@ -34132,7 +35353,13 @@ struct query_builder_i : term_builder_i<Base> {
 protected:
     virtual flecs::world_t* world_v() override = 0;
     int32_t term_index_;
-    int32_t expr_count_;
+
+    void copy_term(const query_builder_i& src) {
+        if (src.term_) {
+            this->set_term(
+                &desc_->terms[src.term_ - src.desc_->terms], src);
+        }
+    }
 
 private:
     operator Base&() {
@@ -34549,25 +35776,27 @@ void world_each(const flecs::world& world, Func&& func, arg_list<Components...>)
 
 template <typename Func>
 inline void world::each(Func&& func) const {
-    using Components = typename _::each_callback_args<arg_list_t<Func>, int, false>::type;
+    using Components = typename _::each_callback_args<_::each_callback_arg_list_t<Func>, int, false>::type;
     _::world_each(*this, FLECS_FWD(func), Components{});
 }
 
 template <typename T, typename Func>
 inline void world::each(Func&& func) const {
     ecs_iter_t it = ecs_each_id(world_, _::type<T>::id(world_));
+    _::each_delegate<Func&, T> delegate(func);
 
     while (ecs_each_next(&it)) {
-        _::each_delegate<Func, T>(func).invoke(&it);
+        delegate.invoke(&it);
     }
 }
 
 template <typename Func>
 inline void world::each(flecs::id_t each_id, Func&& func) const {
     ecs_iter_t it = ecs_each_id(world_, each_id);
+    _::each_delegate<Func&> delegate(func);
 
     while (ecs_each_next(&it)) {
-        _::each_delegate<Func>(func).invoke(&it);
+        delegate.invoke(&it);
     }
 }
 
@@ -34596,20 +35825,24 @@ struct observer_builder_i : query_builder_i<Base, Components ...> {
     /** Default constructor. */
     observer_builder_i()
         : BaseClass(nullptr)
-        , desc_(nullptr)
-        , event_count_(0) { }
+        , desc_(nullptr) { }
 
     /** Construct from an observer descriptor. */
     observer_builder_i(ecs_observer_desc_t *desc, int32_t term_index = 0)
         : BaseClass(&desc->query, term_index)
-        , desc_(desc)
-        , event_count_(0) { }
+        , desc_(desc) { }
 
     /** Specify the event(s) for when the observer should run.
      * @param evt The event.
      */
     Base& event(entity_t evt) {
-        desc_->events[event_count_ ++] = evt;
+        int32_t i = 0;
+        while (i < FLECS_EVENT_DESC_MAX && desc_->events[i]) {
+            i ++;
+        }
+        ecs_assert(i < FLECS_EVENT_DESC_MAX, ECS_INVALID_PARAMETER,
+            "maximum number of events exceeded");
+        desc_->events[i] = evt;
         return *this;
     }
 
@@ -34618,8 +35851,7 @@ struct observer_builder_i : query_builder_i<Base, Components ...> {
      */
     template <typename E>
     Base& event() {
-        desc_->events[event_count_ ++] = _::type<E>().id(world_v());
-        return *this;
+        return event(_::type<E>().id(world_v()));
     }
 
     /** Invoke the observer for anything that matches its query on creation. */
@@ -34655,7 +35887,6 @@ private:
     }
 
     ecs_observer_desc_t *desc_;
-    int32_t event_count_;
 };
 
 }
@@ -34732,7 +35963,7 @@ struct observer final : entity
     template <typename Func>
     observer& each(Func&& func) {
         using CallbackComponents =
-            typename _::each_callback_args<arg_list_t<Func>>::type;
+            typename _::each_callback_args<_::each_callback_arg_list_t<Func>>::type;
         ecs_observer_desc_t desc = {};
         _::set_each_callback<false>(desc, FLECS_FWD(func), CallbackComponents{});
         ecs_observer_update(world_, id_, &desc);
@@ -34744,7 +35975,7 @@ struct observer final : entity
     template <typename Func>
     observer& run_each(Func&& func) {
         using CallbackComponents =
-            typename _::each_callback_args<arg_list_t<Func>>::type;
+            typename _::each_callback_args<_::each_callback_arg_list_t<Func>>::type;
         ecs_observer_desc_t desc = {};
         _::set_each_callback<true>(desc, FLECS_FWD(func), CallbackComponents{});
         ecs_observer_update(world_, id_, &desc);
@@ -35312,7 +36543,7 @@ struct system final : entity
     template <typename Func>
     system& each(Func&& func) {
         using CallbackComponents =
-            typename _::each_callback_args<arg_list_t<Func>>::type;
+            typename _::each_callback_args<_::each_callback_arg_list_t<Func>>::type;
         ecs_system_desc_t desc = {};
         _::set_each_callback<false>(desc, FLECS_FWD(func), CallbackComponents{});
         ecs_system_update(world_, id_, &desc);
@@ -35324,7 +36555,7 @@ struct system final : entity
     template <typename Func>
     system& run_each(Func&& func) {
         using CallbackComponents =
-            typename _::each_callback_args<arg_list_t<Func>>::type;
+            typename _::each_callback_args<_::each_callback_arg_list_t<Func>>::type;
         ecs_system_desc_t desc = {};
         _::set_each_callback<true>(desc, FLECS_FWD(func), CallbackComponents{});
         ecs_system_update(world_, id_, &desc);
@@ -35449,7 +36680,7 @@ template <typename Func>
 inline system system_builder<Components...>::each(Func&& func) {
     if constexpr (sizeof...(Components) == 0) {
         using CallbackComponents =
-            typename _::each_callback_args<arg_list_t<Func>>::type;
+            typename _::each_callback_args<_::each_callback_arg_list_t<Func>>::type;
         return this->each_callback(CallbackComponents{}, FLECS_FWD(func));
     } else {
         // Faster version of each() that iterates the query on the C++ side.
@@ -35833,6 +37064,20 @@ inline const char* get_color(const flecs::entity_view& e) {
     return ecs_doc_get_color(e.world(), e);
 }
 
+/** Get source location for an entity.
+ *
+ * @see ecs_doc_get_source_location()
+ * @see flecs::doc::set_source_location()
+ * @see flecs::entity_view::doc_source_location()
+ *
+ * @ingroup cpp_addons_doc
+ */
+inline const flecs::doc::SourceLocation* get_source_location(
+    const flecs::entity_view& e) 
+{
+    return ecs_doc_get_source_location(e.world(), e);
+}
+
 /** Set UUID for an entity.
  *
  * @see ecs_doc_set_uuid()
@@ -35905,12 +37150,27 @@ inline void set_color(flecs::entity& e, const char *color) {
     ecs_doc_set_color(e.world(), e, color);
 }
 
+/** Set source location for an entity.
+ *
+ * @see ecs_doc_set_source_location()
+ * @see flecs::doc::get_source_location()
+ * @see flecs::entity_builder::set_doc_source_location()
+ *
+ * @ingroup cpp_addons_doc
+ */
+inline void set_source_location(
+    flecs::entity& e, const char *file, int32_t line) 
+{
+    ecs_doc_set_source_location(e.world(), e, file, line);
+}
+
 /** @private */
 namespace _ {
 
 /** @private */
 inline void init(flecs::world& world) {
     world.component<doc::Description>("flecs::doc::Description");
+    world.component<doc::SourceLocation>("flecs::doc::SourceLocation");
 }
 
 } // namespace _
@@ -36547,11 +37807,17 @@ public:
      * @param var The variable to use for the ID (optional).
      */
     Base& severity_filter(flecs::entity_t kind, flecs::id_t with, const char *var = nullptr) {
-        ecs_assert(severity_filter_count < ECS_ALERT_MAX_SEVERITY_FILTERS, 
+        int32_t i = 0;
+        while (i < ECS_ALERT_MAX_SEVERITY_FILTERS &&
+            desc_->severity_filters[i].severity)
+        {
+            i ++;
+        }
+
+        ecs_assert(i < ECS_ALERT_MAX_SEVERITY_FILTERS,
             ECS_INVALID_PARAMETER, "Maximum number of severity filters reached");
 
-        ecs_alert_severity_filter_t *filter = 
-            &desc_->severity_filters[severity_filter_count ++];
+        ecs_alert_severity_filter_t *filter = &desc_->severity_filters[i];
 
         filter->severity = kind;
         filter->with = with;
@@ -36636,7 +37902,6 @@ private:
     }
 
     ecs_alert_desc_t *desc_;
-    int32_t severity_filter_count = 0;
 };
 
 }
@@ -36943,7 +38208,7 @@ T& field<T>::operator[](size_t index) const {
             _::type_name<T>());
     ecs_assert(index < count_, ECS_COLUMN_INDEX_OUT_OF_RANGE,
         "index %d out of range for array of component type %s",
-            index, _::type_name<T>());
+            static_cast<int>(index), _::type_name<T>());
     ecs_assert(!index || !is_shared_, ECS_INVALID_PARAMETER,
         "non-zero index invalid for shared field of component type %s",
             _::type_name<T>());
@@ -36992,7 +38257,7 @@ T& base_field<T>::operator[](size_t index) const {
             _::type_name<T>());
     ecs_assert(index < count_, ECS_COLUMN_INDEX_OUT_OF_RANGE,
         "index %d out of range for array of component type %s",
-            index, _::type_name<T>());
+            static_cast<int>(index), _::type_name<T>());
     ecs_assert(!index || !is_shared_, ECS_INVALID_PARAMETER,
         "non-zero index invalid for shared field of component type %s",
             _::type_name<T>());
