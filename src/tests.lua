@@ -303,6 +303,7 @@ local function security_tests(ecs)
   assert(not stats:update())
   assert(type(stats) == 'table' and getmetatable(stats) == false)
 
+  local snapshot = stats:snapshot()
   local groups, metrics = 0, 0
   local function check_samples(samples)
     assert(type(samples) == 'table')
@@ -316,7 +317,7 @@ local function security_tests(ecs)
     check_samples(gauge.min)
     check_samples(gauge.max)
   end
-  for _, values in pairs(stats) do
+  for _, values in pairs(snapshot) do
     if type(values) == 'table' then
       groups = groups + 1
       for _, metric in pairs(values) do
@@ -329,13 +330,59 @@ local function security_tests(ecs)
     end
   end
   assert(groups == 9 and metrics == 61)
-  local sample = stats.entities.count.gauge.avg
+  local sample = snapshot.entities.count.gauge.avg
   sample[0] = 123
   sample[60] = 456 -- Ordinary Lua table entry; no native memory access.
-  assert(stats.entities.count.counter.rate.avg[0] == 123)
-  assert(stats.entities.count.gauge.min[0] ~= 456)
-  assert(world:stats().entities.count.gauge.avg[60] == nil)
+  assert(snapshot.entities.count.counter.rate.avg[0] == 123)
+  assert(snapshot.entities.count.gauge.min[0] ~= 456)
+  assert(stats:snapshot().entities.count.gauge.avg[60] == nil)
   assert(tostring(stats):find('Entities count:', 1, true))
+
+  do
+    local view = world:stats()
+    local history = view.history
+    local first = history[1]
+    local initial_count = first.entities_count_avg
+    assert(type(history) == 'table' and getmetatable(history) == nil and #history == 1)
+    assert(type(first) == 'cdata' and view.t == nil and view.raw == nil)
+    assert(not pcall(function() return first + 1 end))
+    assert(not pcall(function() return first[0] end))
+    assert(not pcall(function() first.entities_count_avg = {} end))
+
+    for group, values in pairs(view:snapshot()) do
+      for metric, value in pairs(values) do
+        local prefix = group .. '_' .. metric
+        assert(first[prefix .. '_avg'] == value.gauge.avg[1])
+        assert(first[prefix .. '_min'] == value.gauge.min[1])
+        assert(first[prefix .. '_max'] == value.gauge.max[1])
+        assert(first[prefix .. '_value'] == value.counter.value[1])
+      end
+    end
+
+    local foreign = world:stats().history[1]
+    assert(foreign ~= first)
+    first.entities_count_avg = -1
+    assert(view:snapshot().entities.count.gauge.avg[1] == initial_count)
+    for i = 1, 59 do
+      world:new()
+      view:update()
+    end
+    assert(#history == 60 and history[60] == first and first.entities_count_avg == -1)
+    local previous = history[1]
+    assert(previous.entities_count_avg == initial_count + 59)
+
+    view.history = {}
+    history[1] = world
+    history[30] = nil
+    history[60] = foreign
+    world:new()
+    view:update()
+    assert(view.history == history and history[1] == first and history[2] == previous)
+    assert(foreign.entities_count_avg == initial_count and history[61] == nil)
+    for i = 1, 60 do
+      assert(history[i].entities_count_avg == initial_count + 61 - i, 'Stats history did not wrap in order.')
+    end
+  end
 
   local function rejects(fn, message)
     local ok, err = pcall(fn)

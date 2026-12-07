@@ -48,8 +48,16 @@ with up to 32 scalar fields. Supported types are `bool`, `char`, `byte`, `u8/u16
 rejected. Type aliases in the world do not change the interpretation of these descriptors.
 
 `world:set()` and `world:singleton_set()` accept a table initializer or an exact component value returned by `get()`.
-Raw byte strings, pointers, arrays, and values of other component types are rejected. `info()` and `stats()` return
-independent Lua table snapshots; stats sample tables retain zero-based indices.
+Raw byte strings, pointers, arrays, and values of other component types are rejected. `world:info()` returns an
+independent Lua table snapshot.
+
+`world:stats()` records the first measurement. Call `stats:update()` to record another. `stats.history` holds up
+to 60 measurements, newest first. For example, `stats.history[1].performance_fps_avg` gives the latest FPS average.
+Measurement fields follow the names `group_metric_avg`, `group_metric_min`, `group_metric_max`, and
+`group_metric_value`. For counters, `value` is the cumulative total.
+
+Save individual values if you need them after later updates. `stats:snapshot()` returns an independent snapshot
+with zero-based sample indices.
 
 ## Configuration
 

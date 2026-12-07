@@ -5239,9 +5239,10 @@ local function copy_gauge(source)
   }
 end
 
-local function copy_stats(source, destination)
+local function copy_stats(source)
+  local result = {}
   for group, fields in pairs(world_stats_fields) do
-    local metrics = destination[group] or {}
+    local metrics = {}
     for i = 1, #fields do
       local field = fields[i]
       local metric = source[group][field]
@@ -5254,35 +5255,98 @@ local function copy_stats(source, destination)
         },
       }
     end
-    destination[group] = metrics
+    result[group] = metrics
   end
-  return destination
+  return result
+end
+
+const function make_stats_sample_type()
+  local declarations = {}
+  local groups = {}
+  for group, fields in pairs(world_stats_fields) do
+    local metrics = {}
+    for i = 1, #fields do
+      local field = fields[i]
+      local prefix = group .. '_' .. field
+      local names = {
+        field = field,
+        avg = prefix .. '_avg',
+        min = prefix .. '_min',
+        max = prefix .. '_max',
+        value = prefix .. '_value',
+      }
+      metrics[i] = names
+      declarations[#declarations + 1] =
+        'double ' .. names.avg .. ', ' .. names.min .. ', ' .. names.max .. ', ' .. names.value .. ';'
+    end
+    groups[group] = metrics
+  end
+  return ffi.typeof('struct { ' .. table.concat(declarations, ' ') .. ' }'), groups
+end
+
+const stats_sample_t, stats_sample_fields = make_stats_sample_type()
+
+const function copy_stat_sample(source, sample, t)
+  for group, metrics in pairs(stats_sample_fields) do
+    local source_group = source[group]
+    for i = 1, #metrics do
+      local names = metrics[i]
+      local metric = source_group[names.field]
+      local gauge = metric.gauge
+      sample[names.avg] = gauge.avg[t]
+      sample[names.min] = gauge.min[t]
+      sample[names.max] = gauge.max[t]
+      sample[names.value] = metric.counter.value[t]
+    end
+  end
 end
 
 const stats = setmetatable({}, { __mode = 'k' })
 
+const function get_stats_data(view)
+  local stats_data = stats[view]
+  if not stats_data then
+    error('Invalid stats object.', 3)
+  end
+  return stats_data
+end
+
+const function record_stats(view, stats_data)
+  local raw = stats_data.raw
+  ffi.C.ecs_world_stats_get(stats_data.world, raw)
+
+  local t = raw.t
+  local samples = stats_data.samples
+  local sample = samples[t]
+  if not sample then
+    sample = stats_sample_t()
+    samples[t] = sample
+  end
+  copy_stat_sample(raw, sample, t)
+
+  local count = math.min(stats_data.sample_count + 1, ECS_STAT_WINDOW)
+  stats_data.sample_count = count
+
+  -- Only publish samples from the private pool, regardless of edits to the history table.
+  local history = stats_data.history
+  for i = 1, count do
+    rawset(history, i, samples[(t - i + 1) % ECS_STAT_WINDOW])
+  end
+  rawset(view, 'history', history)
+end
+
 const world_stats_mt = {
   __index = {
     update = function (self)
-      local stats_data = stats[self]
-      if not stats_data then
-        error('Invalid stats object.', 2)
-      end
-
-      local raw_struct = stats_data.raw
-      local world = stats_data.world
-
-      ffi.C.ecs_world_stats_get(world, raw_struct)
-      stats_data.t = raw_struct.t
-      copy_stats(raw_struct, self)
+      record_stats(self, get_stats_data(self))
+    end,
+    snapshot = function (self)
+      return copy_stats(get_stats_data(self).raw)
     end,
   },
-  __tostring = function (self)
-    local stats_data = stats[self]
-    if not stats_data then
-      error('Invalid stats object.', 2)
-    end
-    local t = stats_data.t
+  __tostring = function (view)
+    local self = get_stats_data(view).raw
+    local t = self.t
 
     local buf = buffer.new()
 
@@ -5430,15 +5494,17 @@ ffi.metatype('ecs_world_t', {
       return setmetatable(result, world_info_mt)
     end,
     stats = function (self)
-      local new_stats = ecs_world_stats_t()
-      ffi.C.ecs_world_stats_get(self, new_stats)
-      local result = copy_stats(new_stats, {})
-      stats[result] = {
-        raw = new_stats,
+      local result = setmetatable({}, world_stats_mt)
+      local stats_data = {
+        raw = ecs_world_stats_t(),
         world = self,
-        t = new_stats.t,
+        samples = {},
+        history = {},
+        sample_count = 0,
       }
-      return setmetatable(result, world_stats_mt)
+      stats[result] = stats_data
+      record_stats(result, stats_data)
+      return result
     end,
     dim = function (self, entity_count)
       ffi.C.ecs_dim(self, entity_count)
