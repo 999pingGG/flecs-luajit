@@ -5112,6 +5112,8 @@ const ecs_array_desc_t = ffi.typeof 'ecs_array_desc_t'
 const ecs_struct_desc_t = ffi.typeof 'ecs_struct_desc_t'
 const ecs_query_desc_t_vla = ffi.typeof 'ecs_query_desc_t[?]'
 const ecs_iter_t_vla = ffi.typeof 'ecs_iter_t[?]'
+const ecs_script_eval_result_t_vla = ffi.typeof 'ecs_script_eval_result_t[?]'
+const ecs_script_eval_desc_t_vla = ffi.typeof 'ecs_script_eval_desc_t[?]'
 
 const function is_entity(entity)
   return type(entity) == 'cdata' and ffi.typeof(entity) == uint64_t
@@ -6013,6 +6015,27 @@ const cache_options = {
   none = ffi.C.EcsQueryCacheNone,
 }
 
+-- This function rejects unknown options. It is meant as a programming aid rather than a security check.
+const function check_options(options, fields)
+  if options == nil then
+    return
+  end
+
+  for option in pairs(options) do
+    for i = 1, #fields do
+      if fields[i] == option then
+        goto next
+      end
+    end
+
+    error('Unknown option "' .. option .. '"', 3)
+    ::next::
+  end
+end
+
+const world_query_options = {'cached'}
+const world_run_options = {'skip_unknown', 'ir'}
+
 -- TODO: Is exposing a raw ecs_world_t* secure?? Arithmetic is not allowed since it's an incomplete type tho.
 ffi.metatype('ecs_world_t', {
   __index = {
@@ -6554,6 +6577,7 @@ ffi.metatype('ecs_world_t', {
       self:set(component, component, value)
     end,
     query = function (self, query, options)
+      check_options(options, world_query_options)
       const result = query_handle()
       const query_description = ecs_query_desc_t_vla(1)
       query_description[0].expr = query
@@ -6581,6 +6605,22 @@ ffi.metatype('ecs_world_t', {
       }
       return ffi.gc(result, finish_query)
     end,
+    run = function (self, name, code, options)
+      check_options(options, world_run_options)
+      local description
+      if options then
+        description = ecs_script_eval_desc_t_vla(1)
+        description[0].skip_unknown = options.skip_unknown or 0
+        description[0].ir = options.ir or 0
+      end
+      const result = ecs_script_eval_result_t_vla(1)
+
+      if ffi.C.ecs_script_run_w_desc(self, name, code, description, result) ~= 0 then
+        const error_string = ffi.string(result[0].error)
+        ffi.C.ecs_os_api.free_(result[0].error)
+        error(tostring(name or '<Name me!>') .. ':' ..  error_string, 2)
+      end
+    end
   },
   __tostring = function (self)
     return string.format('Flecs world 0x%x', ffi.cast(uint64_t, self))

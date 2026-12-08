@@ -14,7 +14,7 @@ print '*******************'
 
 world:dim(999)
 
-local res = pcall(function() world:dim() end)
+local res = pcall(|| -> world:dim())
 assert(not res)
 print 'World:dim() success'
 
@@ -33,10 +33,10 @@ print 'World:get_entities() success'
 
 world:set_name(entity, 'First Test Entity')
 
-local success = pcall(function() entity = world:new(entity, 'First Test Entity') end)
+local success = pcall(|| -> do entity = world:new(entity, 'First Test Entity') end)
 assert(success, 'Attempt to make a new entity with the same ID and same name failed.')
 
-local success = pcall(function() world:new(entity, 'First Test Entity New Name') end)
+local success = pcall(|| -> world:new(entity, 'First Test Entity New Name'))
 assert(not success, 'Calling world:new() with an existing entity ID but different name succeeded.')
 
 print 'World:new() success'
@@ -47,7 +47,7 @@ local table_with_tostring = setmetatable({}, {
   end
 })
 
-success = pcall(function() world:set_name(entity, table_with_tostring) end)
+success = pcall(|| -> world:set_name(entity, table_with_tostring))
 assert(
   not success,
   "Attempt to set an entity's name by passing a table with a __tostring() metamethod succeeded."
@@ -101,16 +101,16 @@ local translation = world:new_struct('Translation', '{ double x; double y; doubl
 assert(translation, 'Failed to create struct.')
 print 'World:new_struct() success'
 
-assert(not pcall(function() world:new_alias() end), 'Calling new_alias() without parameters succeeded.')
-success = pcall(function() world:new_alias('non-existent component', 'SomeAlias') end)
+assert(not pcall(|| -> world:new_alias()), 'Calling new_alias() without parameters succeeded.')
+success = pcall(|| -> world:new_alias('non-existent component', 'SomeAlias'))
 assert(not success, 'Calling new_alias() with non-existent component succeeded.')
 
 world:new('NotAComponent')
-success = pcall(function() world:new_alias('NotAComponent', 'SomeAlias') end)
+success = pcall(|| -> world:new_alias('NotAComponent', 'SomeAlias'))
 assert(not success,'Calling new_alias() with a non-component succeeded.')
 
 world:new_alias('Translation', 'Position')
-success = pcall(function() world:new_alias('Translation', 'Position') end)
+success = pcall(|| -> world:new_alias('Translation', 'Position'))
 assert(not success, 'Calling new_alias() with an existing alias succeeded.')
 
 print 'World:new_alias() success'
@@ -172,16 +172,16 @@ assert(world2:has(configuration, configuration), "Singleton wasn't added to seco
 
 print 'World:singleton_add() success'
 
-success = pcall(function() world2:new_struct('Pointers', '{ char* CanIHazPointers; }') end)
+success = pcall(|| -> world2:new_struct('Pointers', '{ char* CanIHazPointers; }'))
 assert(not success, 'Creating a struct with pointer succeeded.')
 
-success = pcall(function() world2:new_struct('Arrays', '{ char CanIHazArrays[10]; }') end)
+success = pcall(|| -> world2:new_struct('Arrays', '{ char CanIHazArrays[10]; }'))
 assert(not success, 'Creating a struct with array succeeded.')
 
-assert(not pcall(function() world:new_struct('EmptyStruct', '{}') end))
+assert(not pcall(|| -> world:new_struct('EmptyStruct', '{}')))
 assert(not world:lookup('EmptyStruct'))
 
-success = pcall(function()
+success = pcall(|| -> do
   world:new_struct('With Spaces', '{ int i; }\t\t')
   world:new_struct('123startsWithNumber', '{char      \t     a; \t\t}')
   world2:new_struct('---', '{          bool is_true; }')
@@ -281,7 +281,7 @@ do
   query_world = nil
   collectgarbage()
   assert(refs.world, 'A live query must keep its world alive.')
-  assert(not pcall(function() return query.hello end))
+  assert(not pcall(|| -> query.hello))
 
   query_world = ecs.init()
   local specs = query_world:new_struct('Specs', '{ int megacraps; int terafarts; }')
@@ -422,7 +422,57 @@ do
   assert(rows == 3)
   assert(world:get(first, derived).value == 18 and world:get(first, derived).extra == 22)
   assert(world:get(second, derived).value == 19 and world:get(second, derived).extra == 23)
+
+  local success, message = pcall(|| -> world:query(nil, { nonexistent = 'XD' }))
+  assert(not success and message == 'Unknown option "nonexistent"')
 end
+
+-- lol running a nameless, empty script is valid for Flecs
+world:run()
+assert(not pcall(|| -> world:run(nil, 'something')))
+world:run(nil, [[
+struct MaxSpeed(value: f32)
+
+struct Position(x: f32, y: f32)
+
+prefab SpaceShip {
+  MaxSpeed: {value: 100}
+
+  cockpit {
+    Position: {x: -10, y: 0}
+  }
+}
+
+my_spaceship : SpaceShip {
+  Position: {x: 10, y: 20}
+}
+]])
+assert(world:lookup 'MaxSpeed' > 0)
+assert(world:lookup 'Position' > 0)
+assert(world:lookup 'SpaceShip' > 0)
+assert(world:lookup 'SpaceShip.cockpit' > 0)
+const my_spaceship = world:lookup 'my_spaceship'
+assert(my_spaceship > 0)
+-- TODO: We need to get serialization data for components created out of this library.
+--assert(world:get(my_spaceship, 'SpaceShip').x == 10)
+
+assert(pcall(|| -> world:run('nameful_test', [[
+someentt {
+  UnknownComponent: { value: 42 }
+  Position: { x: 1, y: 2, unknown_member: 3 }
+}
+]], { ir = true, skip_unknown = true })))
+
+local success, message = pcall(|| -> world:run('🚀🗿🚨🚨🚨🚨🚨🚨🚨🚨', [[
+someentt {}
+someotherentt {}
+error!!! {{
+]], { ir = true, skip_unknown = true }))
+assert(not success and message:sub(1, 43) == '🚀🗿🚨🚨🚨🚨🚨🚨🚨🚨:3:')
+
+world:run(nil, nil, {})
+success, message = pcall(|| -> world:run(nil, nil, { a = 1 }))
+assert(not success and message == 'Unknown option "a"')
 
 print 'Functional tests passed successfully!'
 
@@ -437,7 +487,7 @@ local function security_tests(ecs)
   assert(type(info) == 'table' and type(info.cmd) == 'table')
   assert(info.name_prefix == nil or type(info.name_prefix) == 'string')
   assert(getmetatable(info) == false)
-  assert(not pcall(function() return info + 1 end))
+  assert(not pcall(|| -> info + 1))
   local original_time_scale = info.time_scale
   info.time_scale = 123
   assert(world:info().time_scale == original_time_scale)
@@ -448,7 +498,7 @@ local function security_tests(ecs)
 
   local stats = world:stats()
   assert(type(stats) == 'table' and getmetatable(stats) == false)
-  local success, message = pcall(function() stats.update(world) end)
+  local success, message = pcall(|| -> stats.update(world))
   assert(not success and message:find('Invalid stats object.', 1, true))
 
   assert(not stats:update())
@@ -460,7 +510,7 @@ local function security_tests(ecs)
     assert(type(samples) == 'table')
     for i = 0, 59 do assert(type(samples[i]) == 'number') end
     assert(samples[-1] == nil and samples[60] == nil)
-    assert(not pcall(function() return samples + 0 end))
+    assert(not pcall(|| -> samples + 0))
   end
   local function check_gauge(gauge)
     assert(type(gauge) == 'table')
@@ -496,9 +546,9 @@ local function security_tests(ecs)
     local initial_count = first.entities_count_avg
     assert(type(history) == 'table' and getmetatable(history) == nil and #history == 1)
     assert(type(first) == 'cdata' and view.t == nil and view.raw == nil)
-    assert(not pcall(function() return first + 1 end))
-    assert(not pcall(function() return first[0] end))
-    assert(not pcall(function() first.entities_count_avg = {} end))
+    assert(not pcall(|| -> first + 1))
+    assert(not pcall(|| -> first[0]))
+    assert(not pcall(|| -> do first.entities_count_avg = {} end))
 
     for group, values in pairs(view:snapshot()) do
       for metric, value in pairs(values) do
@@ -578,7 +628,7 @@ local function security_tests(ecs)
     '{ u8 float; }',
   }
   for _, description in pairs(invalid_descriptions) do
-    assert(not pcall(function() world:new_struct('ReviewInvalid', description) end))
+    assert(not pcall(|| -> world:new_struct('ReviewInvalid', description)))
     assert(world:lookup('ReviewInvalid') == nil)
   end
   local too_many = '{'
@@ -657,7 +707,7 @@ do
   local pointer = ffi.cast(ffi.typeof('$*', struct), copy)
   local array = ffi.new(ffi.typeof('$[1]', struct), {copy})
   for _, source in ipairs({pointer, array}) do
-    local ok, err = pcall(function() world:set(particle, translation, source) end)
+    local ok, err = pcall(|| -> world:set(particle, translation, source))
     assert(not ok and tostring(err):find('exact component type', 1, true))
   end
 end

@@ -66,6 +66,10 @@ Measurement fields follow the names `group_metric_avg`, `group_metric_min`, `gro
 Save individual values if you need them after later updates. `stats:snapshot()` returns an independent snapshot
 with zero-based sample indices.
 
+`world:run(name, code, options)` runs FlecsScript. All arguments are optional! Though running an empty script is not
+very useful. `options` is an optional table containing the booleans `ir` and `skip_unknown`. Refer to the Flecs'
+documentation for `ecs_script_eval_desc_t`.
+
 ## Configuration
 
 When running `tools/preprocess.sh`, any arguments you pass will be forwarded to `cc`. Therefore, you are able to
