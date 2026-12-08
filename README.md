@@ -51,6 +51,13 @@ rejected. Type aliases in the world do not change the interpretation of these de
 Raw byte strings, pointers, arrays, and values of other component types are rejected. `world:info()` returns an
 independent Lua table snapshot.
 
+With `query:each()`, `[in]` is read-only, `[inout]` allows edits, and `[out]` requires initializing every member.
+By default, owned fields are writable and shared fields are read-only. Edits take effect when the callback returns
+successfully. The callback gets one argument per data field, with `nil` for missing or unsupported values.
+
+Callbacks can yield. Wait until traversal ends before changing entity structure or calling `world:set()` on the same
+world. Copy any component values you want to keep across rows.
+
 `world:stats()` records the first measurement. Call `stats:update()` to record another. `stats.history` holds up
 to 60 measurements, newest first. For example, `stats.history[1].performance_fps_avg` gives the latest FPS average.
 Measurement fields follow the names `group_metric_avg`, `group_metric_min`, `group_metric_max`, and

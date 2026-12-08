@@ -1,15 +1,18 @@
-local ffi = require 'ffi'
-local buffer = require 'string.buffer'
-local table = table
+# 2
+const ffi = require 'ffi'
+const buffer = require 'string.buffer'
+const table = table
 
-local ecs_world_stats_t = ffi.typeof 'ecs_world_stats_t'
-local ecs_metric_t = ffi.typeof 'ecs_metric_t'
-local uint32_t = ffi.typeof 'uint32_t'
-local uint64_t = ffi.typeof 'uint64_t'
-local uint64_t_vla = ffi.typeof 'uint64_t[?]'
-local ecs_entity_desc_t = ffi.typeof 'ecs_entity_desc_t'
-local ecs_array_desc_t = ffi.typeof 'ecs_array_desc_t'
-local ecs_struct_desc_t = ffi.typeof 'ecs_struct_desc_t'
+const ecs_world_stats_t = ffi.typeof 'ecs_world_stats_t'
+const ecs_metric_t = ffi.typeof 'ecs_metric_t'
+const uint32_t = ffi.typeof 'uint32_t'
+const uint64_t = ffi.typeof 'uint64_t'
+const uint64_t_vla = ffi.typeof 'uint64_t[?]'
+const ecs_entity_desc_t = ffi.typeof 'ecs_entity_desc_t'
+const ecs_array_desc_t = ffi.typeof 'ecs_array_desc_t'
+const ecs_struct_desc_t = ffi.typeof 'ecs_struct_desc_t'
+const ecs_query_desc_t_vla = ffi.typeof 'ecs_query_desc_t[?]'
+const ecs_iter_t_vla = ffi.typeof 'ecs_iter_t[?]'
 
 const function is_entity(entity)
   return type(entity) == 'cdata' and ffi.typeof(entity) == uint64_t
@@ -190,6 +193,215 @@ const function parse_struct(description)
 end
 
 const worlds = setmetatable({}, { __mode = 'k' })
+-- The address identifies the handle without keeping it alive.
+const queries = {}
+
+const function check_world_mutation(world)
+  if next(worlds[world].iterators) then
+    error('Cannot change the world while a query is iterating.', 3)
+  end
+end
+
+local function query_is_alive(data)
+  -- Flecs can destroy a cached query when its backing entity is deleted.
+  return data.entity == 0 or (
+    ffi.C.ecs_is_alive(data.world, data.entity)
+    and ffi.C.ecs_query_get(data.world, data.entity) == data.query
+  )
+end
+
+local function release_query(data)
+  if query_is_alive(data) then
+    ffi.C.ecs_query_fini(data.query)
+  end
+end
+
+local function finish_query(handle)
+  local key = string.format('%p', handle)
+  local data = queries[key]
+  if data then
+    queries[key] = nil
+    const world = worlds[data.world]
+    if next(world.iterators) then
+      -- The Lua handle is gone. Wait for the last iterator before native cleanup,
+      -- since freeing a cached query can delete its backing entity.
+      world.pending_queries = world.pending_queries or {}
+      table.insert(world.pending_queries, data)
+    else
+      release_query(data)
+    end
+  end
+end
+
+const function finish_iterator(world, it, completed)
+  if not world.iterators[it] then
+    return
+  end
+  if not completed then
+    ffi.C.ecs_iter_fini(it)
+  end
+  world.iterators[it] = nil
+
+  const pending = world.pending_queries
+  if pending and not next(world.iterators) then
+    world.pending_queries = nil
+    for i = 1, #pending do
+      release_query(pending[i])
+    end
+  end
+end
+
+-- Returns a borrowed pointer to the field's storage for this row, valid only
+-- for the current batch. Shared rows use the same pointer. Sparse rows can return NULL.
+const function row_pointer(it, field, row)
+  if field.stride == false then
+    return ffi.C.ecs_field_at_w_size(it, field.size, field.index, row)
+  end
+  const column = field.column
+  return field.stride == 0 and column or column + row
+end
+
+const function iterate_query(it, data, component_ctypes, callback, options)
+  const query = data.query[0]
+  const fields = {}
+  const args = {}
+  const reads = {}
+  const writes = {}
+  const include_entities = options?.include_entities
+
+  const iter = it[0]
+  while ffi.C.ecs_query_next(it) do
+    -- Set up the field accesses for this batch.
+    local arg_count, read_count, write_count = 0, 0, 0
+    for index = 0, iter.field_count - 1 do
+      -- Flecs stores one bit per field. Only data fields get a callback slot.
+      const mask = 1ull << index
+      if (query.data_fields & mask) == 0 then
+        continue
+      end
+
+      arg_count = arg_count + 1
+      args[arg_count] = nil
+      -- Unset fields and components without a registered Lua type leave a nil slot.
+      const ctype = (iter.set_fields & mask) ~= 0 and component_ctypes[tostring(iter.ids[index])]
+      if not ctype then
+        continue
+      end
+
+      -- The query size belongs to the declared type. A nonzero source means
+      -- the field comes from another entity and all rows share its value.
+      const query_size = query.sizes[index]
+      const shared = iter.sources[index] ~= 0
+      local column, stride
+      -- Sparse fields require a native lookup for each row.
+      if (iter.row_fields & mask) ~= 0 then
+        -- Flecs' sparse accessor requires the matched and declared sizes to agree.
+        if query_size ~= 0 and query_size ~= ctype.size then
+          continue
+        end
+        stride = false
+      else
+        -- Pointer arithmetic on an owned column must step by its actual row size.
+        if not shared and iter.columns ~= nil and ffi.C.ecs_field_stride(it, index) ~= ctype.size then
+          continue
+        end
+        -- The base-field accessor accepts the declared size and uses the actual
+        -- column stride to locate derived components. Copy the matched type's size.
+        const size = query_size ~= 0 and query_size or ctype.size
+        column = ffi.cast(ctype.ptr, ffi.C.ecs_base_field_w_size(it, size, index))
+        if column == nil then
+          continue
+        end
+        stride = shared and 0 or 1
+      end
+
+      local field = fields[index]
+      if not field then
+        field = { index = index }
+        fields[index] = field
+      end
+      -- Cache one buffer per matched type. The remaining entries describe this
+      -- batch's storage, copy size and callback slot for both row loops.
+      const value = field[ctype] or ctype.struct()
+      field[ctype] = value
+      field.value = value
+      field.size = ctype.size
+      field.column = column
+      field.stride = stride
+      field.arg = arg_count
+      args[arg_count] = value
+      -- Explicit [out] fields supply a buffer without reading the stored value.
+      if (data.out_fields & mask) == 0 then
+        read_count = read_count + 1
+        reads[read_count] = field
+      end
+      -- Flecs marks writable fields and treats shared matches as read-only by default.
+      if (query.write_fields & mask) ~= 0 and not (shared and (query.shared_readonly_fields & mask) ~= 0) then
+        write_count = write_count + 1
+        writes[write_count] = field
+      end
+    end
+
+    for row = 0, iter.count - 1 do
+      for j = 1, read_count do
+        const field = reads[j]
+        const ptr = row_pointer(it, field, row)
+        if field.stride == false then
+          args[field.arg] = ptr ~= nil and field.value or nil
+        end
+        if ptr ~= nil then
+          ffi.copy(field.value, ptr, field.size)
+        end
+      end
+
+      if include_entities then
+        callback(iter.entities[row], unpack(args, 1, arg_count))
+      else
+        callback(unpack(args, 1, arg_count))
+      end
+
+      -- If benchmarks justify it, reuse the pointer from copy-in for sparse fields
+      -- that are both readable and writable to save a second Flecs lookup.
+      for j = 1, write_count do
+        const field = writes[j]
+        const ptr = row_pointer(it, field, row)
+        if ptr ~= nil then
+          ffi.copy(ptr, field.value, field.size)
+        end
+      end
+    end
+  end
+end
+
+const iterator_guard_t = ffi.typeof 'struct {}'
+
+const query_handle = ffi.metatype('struct {}', {
+  __index = {
+    each = function (self, callback, options)
+      local data = type(self) == 'cdata' and queries[string.format('%p', self)]
+      if not data or not query_is_alive(data) then
+        error('Invalid query object.', 2)
+      end
+
+      const world = worlds[data.world]
+      const it = ecs_iter_t_vla(1)
+      -- The guard can be collected when a suspended coroutine is abandoned.
+      const guard = ffi.gc(iterator_guard_t(), function ()
+        finish_iterator(world, it, false)
+      end)
+      it[0] = ffi.C.ecs_query_iter(data.world, data.query)
+      world.iterators[it] = self
+      const ok, err = pcall(iterate_query, it, data, world.component_ctypes, callback, options)
+      -- An iterator that ran to completion is finished automatically.
+      ffi.gc(guard, nil)
+      finish_iterator(world, it, ok)
+      if not ok then
+        error(err, 0)
+      end
+    end
+  },
+  __metatable = false,
+})
 
 local function check_component_layout(world, component, ctype)
   local info = ffi.C.ecs_get_type_info(world, component)
@@ -695,6 +907,13 @@ const world_stats_mt = {
   __metatable = false,
 }
 
+const cache_options = {
+  default = ffi.C.EcsQueryCacheDefault,
+  auto = ffi.C.EcsQueryCacheAuto,
+  all = ffi.C.EcsQueryCacheAll,
+  none = ffi.C.EcsQueryCacheNone,
+}
+
 -- TODO: Is exposing a raw ecs_world_t* secure?? Arithmetic is not allowed since it's an incomplete type tho.
 ffi.metatype('ecs_world_t', {
   __index = {
@@ -724,6 +943,7 @@ ffi.metatype('ecs_world_t', {
       return result
     end,
     dim = function (self, entity_count)
+      check_world_mutation(self)
       ffi.C.ecs_dim(self, entity_count)
     end,
     quit = function (self)
@@ -763,6 +983,7 @@ ffi.metatype('ecs_world_t', {
       ffi.C.ecs_set_default_query_flags(self, flags)
     end,
     new = function (self, arg1, arg2)
+      check_world_mutation(self)
       local entity
       local name
 
@@ -829,16 +1050,21 @@ ffi.metatype('ecs_world_t', {
     end,
     delete = function (self, entity)
       if is_entity(entity) then
+        check_world_mutation(self)
         ffi.C.ecs_delete(self, entity)
       else
         for i = 1, #entity do
-          ffi.C.ecs_delete(self, entity[i])
+          const id = entity[i]
+          -- Indexing the caller's list can run Lua code that starts an iterator.
+          check_world_mutation(self)
+          ffi.C.ecs_delete(self, id)
         end
       end
     end,
     new_tag = function (self, name)
       local entity = ffi.C.ecs_lookup(self, name)
       if entity == 0 then
+        check_world_mutation(self)
         entity = ffi.C.ecs_set_name(self, entity, name)
       end
 
@@ -853,6 +1079,7 @@ ffi.metatype('ecs_world_t', {
       end
     end,
     set_name = function (self, entity, name)
+      check_world_mutation(self)
       ffi.C.ecs_set_name(self, entity, name)
     end,
     symbol = function (self, entity)
@@ -884,6 +1111,7 @@ ffi.metatype('ecs_world_t', {
       return ret ~= 0 and ret or nil
     end,
     set_alias = function (self, entity, name)
+      check_world_mutation(self)
       ffi.C.ecs_set_alias(self, entity, name)
     end,
     has = function (self, entity, arg1, arg2)
@@ -907,12 +1135,14 @@ ffi.metatype('ecs_world_t', {
       return ret
     end,
     make_alive = function (self, entity)
+      check_world_mutation(self)
       ffi.C.ecs_make_alive(self, entity)
     end,
     exists = function (self, entity)
       return ffi.C.ecs_exists(self, entity)
     end,
     add = function (self, entity, arg1, arg2)
+      check_world_mutation(self)
       if entity and arg1 and arg2 then
         ecs_add_pair(self, entity, arg1, arg2)
       else
@@ -920,6 +1150,7 @@ ffi.metatype('ecs_world_t', {
       end
     end,
     remove = function (self, entity, arg1, arg2)
+      check_world_mutation(self)
       if arg1 and arg2 then
         ecs_remove_pair(self, entity, arg1, arg2)
       else
@@ -927,9 +1158,11 @@ ffi.metatype('ecs_world_t', {
       end
     end,
     clear = function (self, entity)
+      check_world_mutation(self)
       ffi.C.ecs_clear(self, entity)
     end,
     enable = function (self, entity, component)
+      check_world_mutation(self)
       if component then
         ffi.C.ecs_enable_id(self, entity, component, true)
       else
@@ -937,6 +1170,7 @@ ffi.metatype('ecs_world_t', {
       end
     end,
     disable = function (self, entity, component)
+      check_world_mutation(self)
       if component then
         ffi.C.ecs_enable_id(self, entity, component, false)
       else
@@ -947,6 +1181,7 @@ ffi.metatype('ecs_world_t', {
       return ffi.C.ecs_count_id(self, entity)
     end,
     delete_children = function (self, parent)
+      check_world_mutation(self)
       ffi.C.ecs_delete_with(self, ecs_pair(ffi.C.EcsChildOf, parent))
     end,
     parent = function (self, entity)
@@ -966,21 +1201,27 @@ ffi.metatype('ecs_world_t', {
       return ecs_pair_target(self, pair)
     end,
     add_is_a = function (self, entity, base)
+      check_world_mutation(self)
       ecs_add_pair(self, entity, ffi.C.EcsIsA, base)
     end,
     remove_is_a = function (self, entity, base)
+      check_world_mutation(self)
       ecs_remove_pair(self, entity, ffi.C.EcsIsA, base)
     end,
     add_child_of = function (self, entity, parent)
+      check_world_mutation(self)
       ecs_add_pair(self, entity, ffi.C.EcsChildOf, parent)
     end,
     remove_child_of = function (self, entity, parent)
+      check_world_mutation(self)
       ecs_remove_pair(self, entity, ffi.C.EcsChildOf, parent)
     end,
     auto_override = function (self, entity, component)
+      check_world_mutation(self)
       ffi.C.ecs_add_id(self, entity, ffi.C.ECS_AUTO_OVERRIDE | component)
     end,
     new_enum = function (self, name, description)
+      check_world_mutation(self)
       if ffi.C.ecs_lookup(self, name) ~= 0 then
         error('Component already exists.', 2)
       end
@@ -998,6 +1239,7 @@ ffi.metatype('ecs_world_t', {
       return component
     end,
     new_bitmask = function (self, name, description)
+      check_world_mutation(self)
       if ffi.C.ecs_lookup(self, name) ~= 0 then
         error('Component already exists.', 2)
       end
@@ -1019,6 +1261,7 @@ ffi.metatype('ecs_world_t', {
         error(string.format('Element count out of range (%f)', count), 2)
       end
 
+      check_world_mutation(self)
       if ffi.C.ecs_lookup(self, name) ~= 0 then
         error('Component already exists.', 2)
       end
@@ -1033,6 +1276,7 @@ ffi.metatype('ecs_world_t', {
       return component
     end,
     new_struct = function (self, name, description)
+      check_world_mutation(self)
       check_c_identifier(name)
 
       if ffi.C.ecs_lookup(self, name) ~= 0 then
@@ -1042,7 +1286,7 @@ ffi.metatype('ecs_world_t', {
       local fields, struct = parse_struct(description)
       local ctype = {
         struct = struct,
-        const_ptr = ffi.typeof('const $*', struct),
+        ptr = ffi.typeof('$*', struct),
         size = ffi.sizeof(struct),
         alignment = ffi.alignof(struct),
       }
@@ -1111,6 +1355,7 @@ ffi.metatype('ecs_world_t', {
       return component
     end,
     new_alias = function (self, name, alias)
+      check_world_mutation(self)
       local type_entity = ffi.C.ecs_lookup(self, name)
       if type_entity == 0 then
         error('Component does not exist.', 2)
@@ -1139,6 +1384,7 @@ ffi.metatype('ecs_world_t', {
       return component
     end,
     new_prefab = function (self, id, expression)
+      check_world_mutation(self)
       local entity
       if not id then
         entity = ffi.C.ecs_new(self)
@@ -1171,7 +1417,7 @@ ffi.metatype('ecs_world_t', {
       if data == nil then
         return nil
       end
-      return ctype.struct(ffi.cast(ctype.const_ptr, data)[0])
+      return ctype.struct(ffi.cast(ctype.ptr, data)[0])
     end,
     -- TODO: Get ref.
     set = function (self, entity, component, value)
@@ -1189,6 +1435,7 @@ ffi.metatype('ecs_world_t', {
         error('Expected a table initializer or a value of the exact component type.', 2)
       end
       -- Check after constructing the initializer, before reading its bytes.
+      check_world_mutation(self)
       check_component_layout(self, component, ctype)
       ffi.C.ecs_set_id(self, entity, component, ctype.size, value)
     end,
@@ -1207,6 +1454,34 @@ ffi.metatype('ecs_world_t', {
       end
       self:set(component, component, value)
     end,
+    query = function (self, query, options)
+      const result = query_handle()
+      const query_description = ecs_query_desc_t_vla(1)
+      query_description[0].expr = query
+      query_description[0].cache_kind = cache_options[options?.cached] or ffi.C.EcsQueryCacheDefault
+
+      check_world_mutation(self)
+      const query = ffi.C.ecs_query_init(self, query_description)
+      if query == nil then
+        error('Failed to create query.', 2)
+      end
+
+      const native_query = query[0]
+      local out_fields = 0ull
+      for i = 0, native_query.term_count - 1 do
+        const term = native_query.terms[i]
+        if term.inout == ffi.C.EcsOut and term.field_index >= 0 then
+          out_fields = out_fields | (1ull << term.field_index)
+        end
+      end
+      queries[string.format('%p', result)] = {
+        world = self,
+        query = query,
+        entity = query.entity,
+        out_fields = out_fields & ~native_query.read_fields,
+      }
+      return ffi.gc(result, finish_query)
+    end,
   },
   __tostring = function (self)
     return string.format('Flecs world 0x%x', ffi.cast(uint64_t, self))
@@ -1217,11 +1492,25 @@ ffi.metatype('ecs_world_t', {
 local function register_world(world)
   worlds[world] = {
     component_ctypes = {},
+    iterators = {},
   }
   return world
 end
 
 local function finish_world(world)
+  -- Live queries pin the world during GC. At lua_close it can finalize first.
+  const world_data = worlds[world]
+  if world_data then
+    for it in pairs(world_data.iterators) do
+      finish_iterator(world_data, it, false)
+    end
+    for key, data in pairs(queries) do
+      if rawequal(data.world, world) then
+        queries[key] = nil
+        release_query(data)
+      end
+    end
+  end
   worlds[world] = nil
   ffi.C.ecs_fini(world)
 end
@@ -1230,10 +1519,6 @@ local ret = {}
 
 function ret.init()
   return ffi.gc(register_world(ffi.C.ecs_init()), finish_world)
-end
-
-function ret.mini()
-  return ffi.gc(register_world(ffi.C.ecs_mini()), finish_world)
 end
 
 return ret

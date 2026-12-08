@@ -273,6 +273,157 @@ for i = 1, 10 do
   print(name .. ' has translation and velocity')
 end
 
+do
+  local query_world = ecs.init()
+  query_world:new_tag('Moving')
+  local query = query_world:query('Moving', { cached = 'all' })
+  local refs = setmetatable({ world = query_world, query = query }, { __mode = 'v' })
+  query_world = nil
+  collectgarbage()
+  assert(refs.world, 'A live query must keep its world alive.')
+  assert(not pcall(function() return query.hello end))
+
+  query_world = ecs.init()
+  local specs = query_world:new_struct('Specs', '{ int megacraps; int terafarts; }')
+  local animal = query_world:new_struct('Animal', '{ float length; float weight; }')
+  for i = 0, 10 do
+    const entity = query_world:new()
+    query_world:set(entity, specs, { megacraps = i * 5, terafarts = i * 2 })
+    if math.random() < 0.5 then
+      query_world:set(entity, animal, { length = math.random() * 20, weight = math.random() * 50 })
+    end
+  end
+  query = query_world:query('Specs, Animal')
+  query:each(function (entity, specs, animal)
+    print('Entity #' .. tostring(entity) .. ' produces ' .. specs.megacraps .. ' megacraps every ' .. specs.terafarts .. ' terafarts.')
+    print(specs, animal)
+  end, { include_entities = true })
+
+  query = nil
+  collectgarbage()
+  collectgarbage()
+  collectgarbage()
+  assert(not refs.query and not refs.world, 'The query and its world must be collectible.')
+end
+
+do
+  local world = ecs.init()
+  local input = world:new_struct('Input', '{ int value; }')
+  local counter = world:new_struct('Counter', '{ int value; }')
+  local output = world:new_struct('Output', '{ int value; }')
+  local extra = world:new_tag('Extra')
+  local first, second = world:new(), world:new()
+  for _, entity in ipairs({ first, second }) do
+    world:set(entity, input, { value = 2 })
+    world:set(entity, counter, { value = 3 })
+  end
+  world:set(second, output, { value = 99 })
+
+  local query = world:query('[in] Input, [inout] Counter, [out] ?Output', { cached = 'none' })
+  local buffer, rows = nil, 0
+  query:each(function (entity, source, value, result)
+    assert(buffer == nil or rawequal(buffer, value), 'Each row must reuse the same component buffer.')
+    buffer, rows = value, rows + 1
+    value.value = value.value + source.value
+    source.value = 0
+    assert(not pcall(world.add, world, entity, extra))
+    assert(not pcall(world.delete, world, entity))
+    if entity == second then
+      result.value = value.value * 2
+    else
+      assert(result == nil)
+    end
+  end, { include_entities = true })
+  assert(rows == 2 and world:get(second, output).value == 10)
+  assert(world:get(first, input).value == 2 and world:get(second, input).value == 2)
+  assert(world:get(first, counter).value == 5 and world:get(second, counter).value == 5)
+  world:add(first, extra)
+
+  local owner = world:new('Owner')
+  world:set(owner, input, { value = 7 })
+  world:query('Counter, Input(Owner)'):each(function (value, shared)
+    value.value = value.value + 1
+    shared.value = 0
+  end)
+  assert(world:get(first, counter).value == 6 and world:get(owner, input).value == 7)
+  world:query('Counter, [inout] Input(Owner)'):each(function (_, shared)
+    shared.value = shared.value + 1
+  end)
+  assert(world:get(owner, input).value == 9)
+
+  local marker = {}
+  local ok, err = pcall(query.each, query, function (_, value)
+    value.value = 100
+    error(marker)
+  end)
+  assert(not ok and err == marker and world:get(first, counter).value == 6)
+  world:remove(first, extra)
+
+  local single = world:query('Counter, Output')
+  local resumed = coroutine.create(function ()
+    single:each(function (value)
+      value.value = 8
+      coroutine.yield()
+    end)
+  end)
+  assert(coroutine.resume(resumed))
+  assert(world:get(second, counter).value == 6)
+  assert(coroutine.resume(resumed) and coroutine.status(resumed) == 'dead')
+  assert(world:get(second, counter).value == 8)
+  world:add(second, extra)
+
+  local co = coroutine.create(function ()
+    query:each(function (_, value)
+      value.value = 200
+      coroutine.yield()
+    end)
+  end)
+  assert(coroutine.resume(co))
+  assert(not pcall(world.delete, world, first))
+  assert(ecs.init():new())
+  co = nil
+  collectgarbage()
+  collectgarbage()
+  assert(world:get(first, counter).value == 6 and world:get(second, counter).value == 8)
+  world:add(first, extra)
+end
+
+do
+  local world = ecs.init()
+  local ffi = require 'ffi'
+  -- Use a native base to exercise query inheritance without inheriting reflected members.
+  local external = world:new('QueryExternal')
+  local desc = ffi.new('ecs_component_desc_t', { entity = external, type = { size = 4, alignment = 4 } })
+  assert(ffi.C.ecs_component_init(world, desc) == external)
+  local derived = world:new_struct('QueryLocal', '{ int value; int extra; }')
+  local marker = world:new_struct('QueryMarker', '{ int marker; }')
+  world:add(external, assert(world:lookup('flecs.core.Inheritable')))
+  world:add_is_a(derived, external)
+  local plain, first, second = world:new(), world:new(), world:new()
+  ffi.C.ecs_set_id(world, plain, external, 4, ffi.new('int[1]', 7))
+  world:set(first, derived, { value = 8, extra = 2 })
+  world:set(second, derived, { value = 9, extra = 3 })
+  world:set(plain, marker, { marker = 20 })
+  world:set(first, marker, { marker = 30 })
+  world:set(second, marker, { marker = 40 })
+
+  local rows = 0
+  world:query('[inout] QueryExternal, [in] QueryMarker'):each(function (entity, value, marker_value)
+    assert(marker_value ~= nil, 'An unavailable data field must keep its callback slot.')
+    if entity == plain then
+      assert(value == nil and marker_value.marker == 20)
+    else
+      assert(marker_value.marker == (entity == first and 30 or 40))
+      value.value = value.value + 10
+      value.extra = value.extra + 20
+    end
+    rows = rows + 1
+  end, { include_entities = true })
+  assert(rows == 3)
+  assert(world:get(first, derived).value == 18 and world:get(first, derived).extra == 22)
+  assert(world:get(second, derived).value == 19 and world:get(second, derived).extra == 23)
+end
+
 print 'Functional tests passed successfully!'
 
 -- These tests receive only ecs and selected basic Lua functions. In particular,
