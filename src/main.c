@@ -53,6 +53,9 @@ int main(const int argc, const char* argv[]) {
     goto error;
   }
 
+
+
+
   // stack: error_handler_index, ecs_table, tests_function
 
   // Push ecs_table as arg for tests.lua

@@ -2,17 +2,9 @@
 [![License: WTFPL](https://img.shields.io/badge/License-WTFPL-brightgreen.svg)](http://www.wtfpl.net/about/)
 ![WIP](https://img.shields.io/badge/WIP-red)
 
-**WIP** single-file and pure Lua bindings for [Flecs](https://github.com/SanderMertens/flecs/) using the LuaJIT FFI. The
-aim is to implement at least all the basic Flecs' features that allow making a game. Unsafer operations are not
-implemented yet. Based on [https://github.com/flecs-hub/flecs-lua/]()
-
-A fair attempt is made at making this library safe to expose to untrusted/sandboxed code; for example, for enabling
-third-party mods in a game that uses this. **But I can't give any kind of security guarantee** because this stuff is
-hella hard. I am auditing only for memory bugs: prevent exposing pointer arithmetic to client code, dangling pointers,
-double-frees, that sorta thing. I am not aiming to prevent client code getting into an infinite loop or allocating 999
-TB of RAM. If a mod freezes the game, either you or the OS force-close it. If it freezes the entire computer, you reset
-the computer. Then you delete the mod and carry on. But I'm seeking and destroying vulnerabilities that allow running
-nefarious code or stealing your cat pics.
+**WIP** single-file Lua bindings for Flecs using the LuaJIT FFI. The goal is to cover the core Flecs features for games
+and expose native data directly. The bindings are intended for trusted code. Callers manage the lifetime of borrowed
+pointers and component references. [Flecs](https://github.com/SanderMertens/flecs/) · [flecs-lua](https://github.com/flecs-hub/flecs-lua/)
 
 ## How to build and run the tests
 
@@ -36,45 +28,44 @@ working directory. CMake takes care of this automagically (copies the files to t
 On the Lua side, you only need `distr/ecs.lua`, the standard Lua libraries, and the FFI, BitOp and string buffer
 LuaJIT libraries, all included with the latest LuaJIT commits. On the C side, your app needs to export Flecs' symbols,
 which *nix compilers do by default. For W\*ndows, you need to comment out the second line `#define flecs_STATIC` in
-`flecs.h` and define `flecs_EXPORTS`, probably unless you use Flecs as a DLL, but I haven't tested this. Also, it's
-important to define `FLECS_SOFT_ASSERT` to make Flecs do some checks and allow for recoverable errors, specially if you
-run third-party code, like game mods! Finally, just run `ecs.lua` however you want. It returns the entire module as a
-table.
+`flecs.h` and define `flecs_EXPORTS`, probably unless you use Flecs as a DLL, but I haven't tested this.
+The test executable builds Flecs with `FLECS_SOFT_ASSERT`. Running `ecs.lua` returns the module table.
 
-`world:new_struct(name, description)` accepts nonempty descriptors such as `{ float x; float y; u64 owner; }`,
-with up to 32 scalar fields. Supported types are `bool`, `char`, `byte`, `u8/u16/u32/u64`, `i8/i16/i32/i64`, `f32/f64`,
-`ecs_entity_t`, and `ecs_id_t`. The equivalent fixed-width C integer names (for example, `int32_t`, etc.),
-`int`, `float`, and `double` are also accepted. Pointers, arrays, nested types, callbacks, and arbitrary C syntax are
-rejected. Type aliases in the world do not change the interpretation of these descriptors.
+`world:new_struct(name, body)` returns the component ID and LuaJIT ctype. It passes the body to `ffi.cdef()` and
+Flecs' `ecs_meta_from_desc()`. Flecs supports pointers, fixed-size arrays and named nested types. For declarations
+outside Flecs' C parser, pass `{ reflection = '{ ... }' }` with an equivalent member layout, or use
+`{ reflection = false }` to register just the native size and alignment. Reflected components support `tostring(value)`.
+LuaJIT shares type names across worlds. Use `{ c_name = 'MyUniqueType' }` to choose a specific typedef name when
+another component needs to refer to it. Ordinary registrations use the component name when that typedef is available.
 
-`world:set()` and `world:singleton_set()` accept a table initializer or an exact component value returned by `get()`.
-Raw byte strings, pointers, arrays, and values of other component types are rejected. `world:info()` returns an
-independent Lua table snapshot.
+`world:get()` and `world:singleton_get()` return live references for Lua-defined structs and `void*` for unbound
+native component data. Missing data and tags return `nil`. `world:set()` and `world:singleton_set()` accept typed
+table initializers and any source memory LuaJIT can pass to Flecs. Use the ctype returned by `new_struct()` to copy a
+reference into an independent value. `world:info()` returns Flecs' live `const ecs_world_info_t*`.
 
-`world:query(expr, { cached = 'auto' })` returns a query handle and its entity ID, or `nil` as the second result
-for an anonymous query. Run it with `query:each(callback)`. Query callbacks can yield. Queries and systems accept
-`'default'`, `'auto'`, `'all'`, and `'none'` for `cached`.
+`ecs.init()` returns an `ecs_world_t*` managed by LuaJIT. `world:query(expr, { cached = 'auto' })` returns an
+`ecs_query_t*` and its entity ID, or `nil` as the second result for an anonymous query. Use
+`query:each(callback)` to iterate and `query:fini()` to release it early.
+Query callbacks can yield. Queries and systems accept `'default'`, `'auto'`, `'all'`, and `'none'` for `cached`.
+Worlds are garbage-collected. Each live query keeps its world reachable. When the world is collected, its systems
+and their callbacks are released with it. If a system callback captures its world or a query on that world, delete
+the system to break the reference cycle.
 
 `world:system(expr, { cached = 'auto' }):each(callback)` registers an `OnUpdate` system and returns its entity ID.
 Use `world:progress(dt)` to run a frame, `world:run(system, dt)` to run one system, or
 `world:run_pipeline(pipeline, dt)` to run a pipeline. System callbacks can iterate existing queries on the same
 world, and both callbacks must finish without yielding. An error stops that system's remaining rows, and the
 execution call throws one line per failed system after the other systems run.
-Use `world:delete(system)` to remove a system early or release a callback that captures its own world.
+Use `world:delete(system)` to remove a system early.
 
 Both forms of `:each(callback, { include_entities = true })` pass the entity ID before the component arguments.
-Missing or unsupported values are `nil`. `[in]` is read-only, `[inout]` allows edits, and `[out]` requires initializing
-every member. Owned fields are writable by default. Shared fields are read-only by default. Edits take effect when
-the row callback succeeds. Copy component values you want to keep and wait until traversal ends before changing
-entity structure or calling `world:set()` on that world.
+Each row receives typed references to Flecs storage. Missing or unbound fields are `nil`. Shared fields point to the
+source entity. Writes take effect immediately, including when a callback later raises an error. Access modifiers such
+as `[in]` still inform Flecs scheduling. Lua code is responsible for respecting them and any Flecs ownership rules for
+members such as strings. Copy values you need to keep before the world changes the underlying storage.
 
-`world:stats()` records the first measurement. Call `stats:update()` to record another. `stats.history` holds up
-to 60 measurements, newest first. For example, `stats.history[1].performance_fps_avg` gives the latest FPS average.
-Measurement fields follow the names `group_metric_avg`, `group_metric_min`, `group_metric_max`, and
-`group_metric_value`. For counters, `value` is the cumulative total.
-
-Save individual values if you need them after later updates. `stats:snapshot()` returns an independent snapshot
-with zero-based sample indices.
+`world:stats()` records a measurement in a raw `ecs_world_stats_t`. Pass the same value back to `world:stats(stats)`
+to record another measurement in place. The latest FPS average is `stats.performance.fps.gauge.avg[stats.t]`.
 
 `world:script_run(name, code, options)` runs FlecsScript. All arguments are optional! Though running an empty script is not
 very useful. `options` is an optional table containing the booleans `ir` and `skip_unknown`. Refer to the Flecs'
@@ -88,5 +79,4 @@ example with `./tools/preprocess.sh -Decs_ftime_t=double -Decs_float_t=double`. 
 compile `flecs.c` with the same definitions, otherwise chaos will ensue!
 
 ## TODO
-- Ensure the library is more or less safe to expose to third-party code, like mods.
 - Allow for custom `ecs_os_api_t`.

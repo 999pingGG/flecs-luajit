@@ -4,14 +4,12 @@ const buffer = require 'string.buffer'
 const table = table
 const isyieldable = coroutine.isyieldable
 
-const ecs_world_stats_t = ffi.typeof 'ecs_world_stats_t'
-const ecs_metric_t = ffi.typeof 'ecs_metric_t'
 const uint32_t = ffi.typeof 'uint32_t'
 const uint64_t = ffi.typeof 'uint64_t'
 const uint64_t_vla = ffi.typeof 'uint64_t[?]'
 const ecs_entity_desc_t = ffi.typeof 'ecs_entity_desc_t'
 const ecs_array_desc_t = ffi.typeof 'ecs_array_desc_t'
-const ecs_struct_desc_t = ffi.typeof 'ecs_struct_desc_t'
+const ecs_component_desc_t = ffi.typeof 'ecs_component_desc_t'
 const ecs_query_desc_t_vla = ffi.typeof 'ecs_query_desc_t[?]'
 const ecs_system_desc_t_vla = ffi.typeof 'ecs_system_desc_t[?]'
 const ecs_iter_t_vla = ffi.typeof 'ecs_iter_t[?]'
@@ -40,10 +38,6 @@ end
 
 const function ecs_add_pair(world, subject, first, second)
   ffi.C.ecs_add_id(world, subject, ecs_pair(first, second))
-end
-
-const function ecs_get_path(world, entity)
-  return ffi.C.ecs_get_path_w_sep(world, 0, entity, '.', nil)
 end
 
 const function ecs_has_pair(world, entity, first, second)
@@ -110,327 +104,205 @@ const function init_scope(world, id)
   end
 end
 
--- Only these scalar types may cross the sandbox boundary. In particular, do
--- not resolve user-provided type names through the world's editable aliases.
-const scalar_types = {
-  bool         = { c = 'bool',          id = ffi.C.FLECS_IDecs_bool_tID_   },
-  char         = { c = 'char',          id = ffi.C.FLECS_IDecs_char_tID_   },
-  byte         = { c = 'unsigned char', id = ffi.C.FLECS_IDecs_byte_tID_   },
-  u8           = { c = 'uint8_t',       id = ffi.C.FLECS_IDecs_u8_tID_     },
-  u16          = { c = 'uint16_t',      id = ffi.C.FLECS_IDecs_u16_tID_    },
-  u32          = { c = 'uint32_t',      id = ffi.C.FLECS_IDecs_u32_tID_    },
-  u64          = { c = 'uint64_t',      id = ffi.C.FLECS_IDecs_u64_tID_    },
-  i8           = { c = 'int8_t',        id = ffi.C.FLECS_IDecs_i8_tID_     },
-  i16          = { c = 'int16_t',       id = ffi.C.FLECS_IDecs_i16_tID_    },
-  i32          = { c = 'int32_t',       id = ffi.C.FLECS_IDecs_i32_tID_    },
-  i64          = { c = 'int64_t',       id = ffi.C.FLECS_IDecs_i64_tID_    },
-  f32          = { c = 'float',         id = ffi.C.FLECS_IDecs_f32_tID_    },
-  f64          = { c = 'double',        id = ffi.C.FLECS_IDecs_f64_tID_    },
-  ecs_entity_t = { c = 'ecs_entity_t',  id = ffi.C.FLECS_IDecs_entity_tID_ },
-  ecs_id_t     = { c = 'ecs_id_t',      id = ffi.C.FLECS_IDecs_id_tID_     },
-}
-const scalar_aliases = {
-  uint8_t = 'u8',
-  uint16_t = 'u16',
-  uint32_t = 'u32',
-  uint64_t = 'u64',
-  int8_t = 'i8',
-  int16_t = 'i16',
-  int32_t = 'i32',
-  int64_t = 'i64',
-  float = 'f32',
-  double = 'f64',
-  int = 'i32',
-}
-
-const function check_c_identifier(identifier)
-  if type(identifier) ~= 'string' then
-    error('Expected a C identifier string.', 3)
-  end
-  if not identifier:match '^%a[%a_%d]*$' then
-    error('Not a valid C identifier: "' .. identifier .. '"', 3)
-  end
-end
-
-const MAX_STRUCT_MEMBERS = ffi.sizeof(ecs_struct_desc_t().members) / ffi.sizeof('ecs_member_t')
-
-const function parse_struct(description)
-  if type(description) ~= 'string' then
-    error('Expected a struct descriptor string.', 3)
-  end
-
-  const body = description:match('^%s*{(.*)}%s*$')
-  if not body then
-    error('Expected a struct descriptor of the form { type field; ... }.', 3)
-  end
-
-  local fields, declarations, names = {}, {}, {}
-  local pos = 1
-  while not body:sub(pos):match('^%s*$') do
-    local first, last, type_name, name = body:find('%s*([A-Za-z_][A-Za-z_0-9]*)%s+([A-Za-z_][A-Za-z_0-9]*)%s*;', pos)
-    if first ~= pos then
-      error('Invalid struct field: only scalar declarations are allowed.', 3)
-    end
-    local scalar = scalar_types[scalar_aliases[type_name] or type_name]
-    if not scalar then
-      error('Unsupported struct field type: ' .. type_name, 3)
-    end
-    if names[name] then
-      error('Duplicate struct field: ' .. name, 3)
-    end
-    if #fields == MAX_STRUCT_MEMBERS then
-      error('Too many struct fields.', 3)
-    end
-    names[name] = true
-    fields[#fields + 1] = { name = name, scalar = scalar }
-    declarations[#declarations + 1] = scalar.c .. ' ' .. name .. ';'
-    pos = last + 1
-  end
-  if #fields == 0 then
-    error('A struct must have at least one field.', 3)
-  end
-
-  -- Compile just an anonymous type from validated tokens. No declarations or
-  -- user-selected typedef names are added to LuaJIT's global C namespace.
-  local struct = ffi.typeof('struct { ' .. table.concat(declarations, ' ') .. ' }')
-  return fields, struct
-end
+-- C aliases for the Flecs primitive names accepted by its reflection parser.
+ffi.cdef[[
+typedef ecs_byte_t byte;
+typedef ecs_u8_t u8;
+typedef ecs_u16_t u16;
+typedef ecs_u32_t u32;
+typedef ecs_u64_t u64;
+typedef ecs_i8_t i8;
+typedef ecs_i16_t i16;
+typedef ecs_i32_t i32;
+typedef ecs_i64_t i64;
+typedef ecs_f32_t f32;
+typedef ecs_f64_t f64;
+]]
 
 const worlds = setmetatable({}, { __mode = 'k' })
--- The address identifies the handle without keeping it alive.
-const queries = {}
+const queries = setmetatable({}, { __mode = 'k' })
+const systems = setmetatable({}, { __mode = 'k' })
 
 const function check_world_mutation(world)
   const data = worlds[world]
-  if data.running_systems then
-    error('Cannot change the world while systems are running.', 3)
-  end
-  if next(data.iterators) then
-    error('Cannot change the world while a query is iterating.', 3)
+  if data.running_systems or next(data.iterators) then
+    error('Cannot change the world during query or system iteration.', 3)
   end
 end
 
-local function query_is_alive(data)
-  -- Flecs can destroy a cached query when its backing entity is deleted.
-  return data.entity == 0 or (
+const function query_is_alive(data)
+  return data.query ~= nil and (data.entity == 0 or (
     ffi.C.ecs_is_alive(data.world, data.entity)
     and ffi.C.ecs_query_get(data.world, data.entity) == data.query
-  )
+  ))
 end
 
-local function release_query(data)
+const function release_query(data)
   if query_is_alive(data) then
-    ffi.C.ecs_query_fini(data.query)
+    ffi.C.ecs_query_fini(ffi.cast('ecs_query_t*', data.query))
   end
+  data.query, data.world = nil, nil
+  data.owner.queries[data] = nil
 end
 
-local function release_pending_queries(world)
-  const pending = world.pending_queries
-  if pending and not world.running_systems and not next(world.iterators) then
-    world.pending_queries = nil
-    for i = 1, #pending do
-      release_query(pending[i])
-    end
+const function release_pending_queries(world)
+  if world.running_systems or next(world.iterators) then
+    return
   end
-end
-
-local function finish_query(handle)
-  local key = string.format('%p', handle)
-  local data = queries[key]
-  if data then
-    queries[key] = nil
-    const world = worlds[data.world]
-    if world.running_systems or next(world.iterators) then
-      -- Freeing a cached query can delete its backing entity.
-      world.pending_queries = world.pending_queries or {}
-      table.insert(world.pending_queries, data)
-    else
+  for data, pending in pairs(world.queries) do
+    if pending then
       release_query(data)
     end
   end
 end
 
-const function finish_iterator(world, it, completed)
-  if not world.iterators[it] then
+const function finish_query(data)
+  if data.query == nil then
     return
   end
-  if not completed then
-    ffi.C.ecs_iter_fini(it)
+  const world = data.owner
+  if world.running_systems or next(world.iterators) then
+    world.queries[data] = true
+  else
+    release_query(data)
   end
-  world.iterators[it] = nil
-  release_pending_queries(world)
 end
 
--- Returns a borrowed pointer to the field's storage for this row, valid only
--- for the current batch. Shared rows use the same pointer. Sparse rows can return NULL.
-const function row_pointer(it, field, row)
-  if field.stride == false then
-    return ffi.C.ecs_field_at_w_size(it, field.size, field.index, row)
+const function finish_iterator(world, iterator, completed)
+  if world.iterators[iterator] then
+    if not completed then
+      ffi.C.ecs_iter_fini(iterator)
+    end
+    world.iterators[iterator] = nil
+    release_pending_queries(world)
   end
-  const column = field.column
-  return field.stride == 0 and column or column + row
 end
 
-const function iterate_rows(it, out_fields, component_ctypes, callback, options, buffers, batch_ready)
-  buffers = buffers or { fields = {}, args = {}, reads = {}, writes = {} }
-  const include_entities = options?.include_entities
+const function component_type(world, ctypes, id)
+  if ECS_IS_PAIR(id) then
+    id = ffi.C.ecs_get_typeid(world, id)
+  end
+  -- Entity IDs have 32 index bits and 16 generation bits.
+  return ctypes[tonumber(id)]
+end
+
+const function visit_batch(it, ctypes, callback, include_entities)
+  const args, fields = {}, {}
   const iter = it[0]
-  const query = iter.query[0]
-  const fields, args, reads, writes = buffers.fields, buffers.args, buffers.reads, buffers.writes
-  while batch_ready or ffi.C.ecs_query_next(it) do
-    -- Set up the field accesses for this batch.
-    local arg_count, read_count, write_count = 0, 0, 0
-    for index = 0, iter.field_count - 1 do
-      -- Flecs stores one bit per field. Only data fields get a callback slot.
-      const mask = 1ull << index
-      if (query.data_fields & mask) == 0 then
+  const query = iter.query
+  local arg_count = include_entities and 1 or 0
+  for index = 0, iter.field_count - 1 do
+    const mask = 1ull << index
+    if (query.data_fields & mask) == 0 then
+      continue
+    end
+
+    arg_count = arg_count + 1
+    if (iter.set_fields & mask) == 0 then
+      continue
+    end
+    const id = iter.ids[index]
+    const ctype = component_type(iter.world, ctypes, id)
+    if not ctype then
+      continue
+    end
+
+    const shared = iter.sources[index] ~= 0
+    const sparse = (iter.row_fields & mask) ~= 0
+    const size = query.sizes[index] ~= 0 and query.sizes[index] or ctype.size
+    local column
+    if not sparse then
+      column = ffi.cast(ctype.ptr, ffi.C.ecs_base_field_w_size(it, size, index))
+      if column == nil then
         continue
       end
+    end
 
-      arg_count = arg_count + 1
-      args[arg_count] = nil
-      -- Unset fields and components without a registered Lua type leave a nil slot.
-      const ctype = (iter.set_fields & mask) ~= 0 and component_ctypes[tostring(iter.ids[index])]
-      if not ctype then
-        continue
+    if shared then
+      if sparse then
+        column = ffi.cast(ctype.ptr, ffi.C.ecs_get_id(iter.world, iter.sources[index], id))
       end
+      args[arg_count] = column ~= nil and column[0] or nil
+    else
+      fields[#fields + 1] = {
+        column = column, ctype = ctype, index = index, id = id,
+        sparse_base = sparse and size ~= ctype.size, arg = arg_count,
+      }
+    end
+  end
 
-      -- The query size belongs to the declared type. A nonzero source means
-      -- the field comes from another entity and all rows share its value.
-      const query_size = query.sizes[index]
-      const shared = iter.sources[index] ~= 0
-      local column, stride
-      -- Sparse fields require a native lookup for each row.
-      if (iter.row_fields & mask) ~= 0 then
-        -- Flecs' sparse accessor requires the matched and declared sizes to agree.
-        if query_size ~= 0 and query_size ~= ctype.size then
-          continue
-        end
-        stride = false
+  for row = 0, iter.count - 1 do
+    if include_entities then
+      args[1] = iter.entities[row]
+    end
+    for _, field in ipairs(fields) do
+      const column = field.column
+      if column then
+        args[field.arg] = column[row]
       else
-        -- Pointer arithmetic on an owned column must step by its actual row size.
-        if not shared and iter.columns ~= nil and ffi.C.ecs_field_stride(it, index) ~= ctype.size then
-          continue
+        const ctype = field.ctype
+        local ptr
+        if field.sparse_base then
+          ptr = ffi.C.ecs_get_id(iter.world, iter.entities[row], field.id)
+        else
+          ptr = ffi.C.ecs_field_at_w_size(it, ctype.size, field.index, row)
         end
-        -- The base-field accessor accepts the declared size and uses the actual
-        -- column stride to locate derived components. Copy the matched type's size.
-        const size = query_size ~= 0 and query_size or ctype.size
-        column = ffi.cast(ctype.ptr, ffi.C.ecs_base_field_w_size(it, size, index))
-        if column == nil then
-          continue
-        end
-        stride = shared and 0 or 1
-      end
-
-      local field = fields[index]
-      if not field then
-        field = { index = index }
-        fields[index] = field
-      end
-      -- Cache one buffer per matched type. The remaining entries describe this
-      -- batch's storage, copy size and callback slot for both row loops.
-      const value = field[ctype] or ctype.struct()
-      field[ctype] = value
-      field.value = value
-      field.size = ctype.size
-      field.column = column
-      field.stride = stride
-      field.arg = arg_count
-      args[arg_count] = value
-      -- Explicit [out] fields supply a buffer without reading the stored value.
-      if (out_fields & mask) == 0 then
-        read_count = read_count + 1
-        reads[read_count] = field
-      end
-      -- Flecs marks writable fields and treats shared matches as read-only by default.
-      if (query.write_fields & mask) ~= 0 and not (shared and (query.shared_readonly_fields & mask) ~= 0) then
-        write_count = write_count + 1
-        writes[write_count] = field
+        args[field.arg] = ptr ~= nil and ffi.cast(ctype.ptr, ptr)[0] or nil
       end
     end
-
-    for row = 0, iter.count - 1 do
-      for j = 1, read_count do
-        const field = reads[j]
-        const ptr = row_pointer(it, field, row)
-        if field.stride == false then
-          args[field.arg] = ptr ~= nil and field.value or nil
-        end
-        if ptr ~= nil then
-          ffi.copy(field.value, ptr, field.size)
-        end
-      end
-
-      if include_entities then
-        callback(iter.entities[row], unpack(args, 1, arg_count))
-      else
-        callback(unpack(args, 1, arg_count))
-      end
-
-      -- If benchmarks justify it, reuse the pointer from copy-in for sparse fields
-      -- that are both readable and writable to save a second Flecs lookup.
-      for j = 1, write_count do
-        const field = writes[j]
-        const ptr = row_pointer(it, field, row)
-        if ptr ~= nil then
-          ffi.copy(ptr, field.value, field.size)
-        end
-      end
-    end
-    if batch_ready then
-      return buffers
-    end
+    callback(unpack(args, 1, arg_count))
   end
 end
 
-local function query_out_fields(query)
-  local mask = 0ull
-  for i = 0, query.term_count - 1 do
-    const term = query.terms[i]
-    if term.inout == ffi.C.EcsOut and term.field_index >= 0 then
-      mask = mask | (1ull << term.field_index)
-    end
+const function iterate_query(it, ctypes, callback, include_entities)
+  while ffi.C.ecs_query_next(it) do
+    visit_batch(it, ctypes, callback, include_entities)
   end
-  return mask & ~query.read_fields
 end
 
-const iterator_guard_t = ffi.typeof 'struct {}'
-
-const query_handle = ffi.metatype('struct {}', {
+ffi.metatype('ecs_query_t', {
   __index = {
     each = function (self, callback, options)
-      local data = type(self) == 'cdata' and queries[string.format('%p', self)]
+      const data = queries[self]
       if not data or not query_is_alive(data) then
-        error('Invalid query object.', 2)
+        error('Query has been destroyed.', 2)
       end
 
-      const world = worlds[data.world]
+      const world = data.owner
       const system_iterator = world.system_iterator
       if world.running_systems and (not system_iterator or isyieldable()) then
         error('Nested queries must run synchronously inside a system callback.', 2)
       end
+      const include_entities = options?.include_entities
       const it = ecs_iter_t_vla(1)
-      -- The guard can be collected when a suspended coroutine is abandoned.
-      const guard = ffi.gc(iterator_guard_t(), function ()
-        finish_iterator(world, it, false)
+      -- Track a borrowed pointer so an abandoned coroutine can collect its iterator.
+      const iterator = ffi.cast('ecs_iter_t*', it)
+      const stage = system_iterator and system_iterator.stage or data.world
+      it[0] = ffi.C.ecs_query_iter(stage, self)
+      world.iterators[iterator] = self
+      ffi.gc(it, function ()
+        finish_iterator(world, iterator, false)
       end)
-      const query_world = system_iterator and system_iterator.stage or data.world
-      it[0] = ffi.C.ecs_query_iter(query_world, data.query)
-      world.iterators[it] = self
-      const ok, err = pcall(iterate_rows, it, data.out_fields, world.component_ctypes, callback, options)
-      -- An iterator that ran to completion is finished automatically.
-      ffi.gc(guard, nil)
-      finish_iterator(world, it, ok)
+      const ok, err = pcall(iterate_query, it, world.component_ctypes, callback, include_entities)
+      ffi.gc(it, nil)
+      finish_iterator(world, iterator, ok)
       if not ok then
         error(err, 0)
       end
-    end
+    end,
+    fini = function (self)
+      const data = queries[self]
+      if data then
+        queries[self] = nil
+        ffi.gc(self, nil)
+        finish_query(data)
+      end
+    end,
   },
-  __metatable = false,
 })
 
 -- Only Lua calls through run_systems can dispatch Lua systems. Each native
--- invocation owns its buffers, failures and pending error messages.
+-- invocation tracks which systems have failed and their error messages.
 local active_system_run
 
 local function dispatch_system(it)
@@ -439,36 +311,30 @@ local function dispatch_system(it)
     return
   end
   const world = run.data
-  const system = world.systems[tostring(it.system)]
-  if not system then
-    return
-  end
-  const buffers = run.buffers[system]
-  if buffers == false then
+  const system = run.systems[tonumber(it.system)]
+  if not system or run.failed[system] then
     return
   end
   const previous_iterator = world.system_iterator
   world.system_iterator = it
-  const ok, result = pcall(iterate_rows, it, system.out_fields, world.component_ctypes,
-    system.callback, system.options, buffers, true)
+  const ok, result = pcall(visit_batch, it, world.component_ctypes,
+    system.callback, system.include_entities)
   world.system_iterator = previous_iterator
   if not ok then
-    run.buffers[system] = false -- Skip the system's remaining batches this call.
+    run.failed[system] = true -- Skip the system's remaining batches this call.
     local errors = run.errors
     errors[#errors + 1] = result or false
-  elseif not buffers then
-    run.buffers[system] = result
   end
 end
 
 const system_callback = ffi.cast('ecs_iter_action_t', dispatch_system)
 
 local function prune_systems(world)
-  const systems = worlds[world].systems
-  for key, system in pairs(systems) do
+  const callbacks = systems[world]
+  for key, system in pairs(callbacks) do
     const native = ffi.C.ecs_is_alive(world, system.entity) and ffi.C.ecs_system_get(world, system.entity)
     if not native or native == nil or native.action ~= system_callback then
-      systems[key] = nil
+      callbacks[key] = nil
     end
   end
 end
@@ -482,11 +348,11 @@ require('jit').off(call_systems_native)
 local function run_systems(world, fn, ...)
   check_world_mutation(world)
   const data = worlds[world]
-  const run = { world = world, data = data, buffers = {}, errors = {} }
+  const run = { world = world, data = data, systems = systems[world], failed = {}, errors = {} }
   const previous = active_system_run
   active_system_run = run
   data.running_systems = true
-  const ok, result = pcall(call_systems_native, fn, world, ...)
+  const ok, result = pcall(call_systems_native, fn, run.world, ...)
   data.running_systems = false
   active_system_run = previous
   release_pending_queries(data)
@@ -505,7 +371,6 @@ local function run_systems(world, fn, ...)
   return result
 end
 
-const include_system_entities = { include_entities = true }
 const system_builder = {}
 system_builder.__index = system_builder
 
@@ -527,176 +392,54 @@ function system_builder:each(callback, options)
   if entity == 0 then
     error('Failed to create system.', 2)
   end
-  const native = ffi.C.ecs_system_get(world, entity)
-  -- Boxed uint64 IDs need string keys for lookup by value.
-  worlds[world].systems[tostring(entity)] = {
+  systems[world][tonumber(entity)] = {
     entity = entity,
     callback = callback,
-    options = include_entities and include_system_entities or nil,
-    out_fields = query_out_fields(native.query),
+    include_entities = include_entities,
   }
   return entity
 end
 
-local function check_component_layout(world, component, ctype)
-  local info = ffi.C.ecs_get_type_info(world, component)
-  -- Flecs component records are indexed without generation bits.
-  if info == nil or info.component ~= component or info.size ~= ctype.size or info.alignment ~= ctype.alignment then
-    error('Component native layout does not match its Lua type.', 3)
-  end
+const world_info_fields = {
+  'last_component_id', 'delta_time_raw', 'delta_time', 'time_scale', 'target_fps',
+  'frame_time_total', 'system_time_total', 'emit_time_total', 'merge_time_total', 'rematch_time_total',
+  'world_time_total', 'world_time_total_raw', 'frame_count_total', 'merge_count_total',
+  'eval_comp_monitors_total', 'rematch_count_total', 'id_create_total', 'id_delete_total',
+  'table_create_total', 'table_delete_total', 'pipeline_build_count_total', 'systems_ran_total',
+  'observers_ran_total', 'queries_ran_total', 'tag_id_count', 'component_id_count',
+  'pair_id_count', 'table_count', 'creation_time',
+}
+const command_fields = {
+  'add_count', 'remove_count', 'delete_count', 'clear_count', 'set_count', 'ensure_count',
+  'modified_count', 'discard_count', 'event_count', 'other_count', 'batched_entity_count', 'batched_command_count',
+}
+
+const function field_label(name)
+  return (name:gsub('_', ' '):gsub('^%l', string.upper))
 end
 
-const world_info_mt = {
+ffi.metatype('ecs_world_info_t', {
   __tostring = function (self)
-    local buf = buffer.new()
-
-    buf:put 'Last component id: '
-    buf:put(self.last_component_id)
-    buf:put '\nDelta time raw: '
-    buf:put(self.delta_time_raw)
-    buf:put '\nDelta time: '
-    buf:put(self.delta_time)
-    buf:put '\nTime scale: '
-    buf:put(self.time_scale)
-    buf:put '\nTarget fps: '
-    buf:put(self.target_fps)
-    buf:put '\nFrame time total: '
-    buf:put(self.frame_time_total)
-    buf:put '\nSystem time total: '
-    buf:put(self.system_time_total)
-    buf:put '\nEmit time total: '
-    buf:put(self.emit_time_total)
-    buf:put '\nMerge time total: '
-    buf:put(self.merge_time_total)
-    buf:put '\nRematch time total: '
-    buf:put(self.rematch_time_total)
-    buf:put '\nWorld time total: '
-    buf:put(self.world_time_total)
-    buf:put '\nWorld time total raw: '
-    buf:put(self.world_time_total_raw)
-    buf:put '\nFrame count total: '
-    buf:put(self.frame_count_total)
-    buf:put '\nMerge count total: '
-    buf:put(self.merge_count_total)
-    buf:put '\nEval comp monitors total: '
-    buf:put(self.eval_comp_monitors_total)
-    buf:put '\nRematch count total: '
-    buf:put(self.rematch_count_total)
-    buf:put '\nId create total: '
-    buf:put(self.id_create_total)
-    buf:put '\nId delete total: '
-    buf:put(self.id_delete_total)
-    buf:put '\nTable create total: '
-    buf:put(self.table_create_total)
-    buf:put '\nTable delete total: '
-    buf:put(self.table_delete_total)
-    buf:put '\nPipeline build count total: '
-    buf:put(self.pipeline_build_count_total)
-    buf:put '\nSystems ran total: '
-    buf:put(self.systems_ran_total)
-    buf:put '\nObservers ran total: '
-    buf:put(self.observers_ran_total)
-    buf:put '\nQueries ran total: '
-    buf:put(self.queries_ran_total)
-    buf:put '\nTag id count: '
-    buf:put(self.tag_id_count)
-    buf:put '\nComponent id count: '
-    buf:put(self.component_id_count)
-    buf:put '\nPair id count: '
-    buf:put(self.pair_id_count)
-    buf:put '\nTable count: '
-    buf:put(self.table_count)
-    buf:put('\nCreation time:')
-    buf:put(self.creation_time)
-    buf:put '\nCommand add count: '
-    buf:put(self.cmd.add_count)
-    buf:put '\nCommand remove count: '
-    buf:put(self.cmd.remove_count)
-    buf:put '\nCommand delete count: '
-    buf:put(self.cmd.delete_count)
-    buf:put '\nCommand clear count: '
-    buf:put(self.cmd.clear_count)
-    buf:put '\nCommand set count: '
-    buf:put(self.cmd.set_count)
-    buf:put '\nCommand ensure count: '
-    buf:put(self.cmd.ensure_count)
-    buf:put '\nCommand modified count: '
-    buf:put(self.cmd.modified_count)
-    buf:put '\nCommand discard count: '
-    buf:put(self.cmd.discard_count)
-    buf:put '\nCommand event count: '
-    buf:put(self.cmd.event_count)
-    buf:put '\nCommand other count: '
-    buf:put(self.cmd.other_count)
-    buf:put '\nCommand batched entity count: '
-    buf:put(self.cmd.batched_entity_count)
-    buf:put '\nCommand batched command count: '
-    buf:put(self.cmd.batched_command_count)
-    buf:put '\nName prefix: '
-    if self.name_prefix == nil then
-      buf:put '(null)'
-    else
-      buf:put(self.name_prefix)
+    const buf = buffer.new()
+    for _, field in ipairs(world_info_fields) do
+      buf:put(field_label(field), ': ', self[field], '\n')
     end
-
+    for _, field in ipairs(command_fields) do
+      buf:put('Command ', field:gsub('_', ' '), ': ', self.cmd[field], '\n')
+    end
+    buf:put('Name prefix: ', self.name_prefix ~= nil and ffi.string(self.name_prefix) or '(null)')
     return buf:get()
   end,
-  __metatable = false,
-}
+})
 
--- Keep native pointers, references, and arrays behind the API boundary.
--- Explicit field lists prevent a future pointer field from leaking by default.
-const world_info_fields = {
-  'last_component_id',
-  'delta_time_raw',
-  'delta_time',
-  'time_scale',
-  'target_fps',
-  'frame_time_total',
-  'system_time_total',
-  'emit_time_total',
-  'merge_time_total',
-  'rematch_time_total',
-  'world_time_total',
-  'world_time_total_raw',
-  'frame_count_total',
-  'merge_count_total',
-  'eval_comp_monitors_total',
-  'rematch_count_total',
-  'id_create_total',
-  'id_delete_total',
-  'table_create_total',
-  'table_delete_total',
-  'pipeline_build_count_total',
-  'systems_ran_total',
-  'observers_ran_total',
-  'queries_ran_total',
-  'tag_id_count',
-  'component_id_count',
-  'pair_id_count',
-  'table_count',
-  'creation_time',
-}
-const world_command_fields = {
-  'add_count',
-  'remove_count',
-  'delete_count',
-  'clear_count',
-  'set_count',
-  'ensure_count',
-  'modified_count',
-  'discard_count',
-  'event_count',
-  'other_count',
-  'batched_entity_count',
-  'batched_command_count',
-}
-const world_stats_fields = {
-  entities = {
+const stats_groups = {
+  {
+    'entities',
     'count',
     'not_alive_count',
   },
-  components = {
+  {
+    'components',
     'tag_count',
     'component_count',
     'pair_count',
@@ -704,18 +447,21 @@ const world_stats_fields = {
     'create_count',
     'delete_count',
   },
-  tables = {
+  {
+    'tables',
     'count',
     'empty_count',
     'create_count',
     'delete_count',
   },
-  queries = {
+  {
+    'queries',
     'query_count',
     'observer_count',
     'system_count',
   },
-  commands = {
+  {
+    'commands',
     'add_count',
     'remove_count',
     'delete_count',
@@ -728,7 +474,8 @@ const world_stats_fields = {
     'batched_entity_count',
     'batched_count',
   },
-  frame = {
+  {
+    'frame',
     'frame_count',
     'merge_count',
     'rematch_count',
@@ -737,7 +484,8 @@ const world_stats_fields = {
     'observers_ran',
     'event_emit_count',
   },
-  performance = {
+  {
+    'performance',
     'world_time_raw',
     'world_time',
     'frame_time',
@@ -748,7 +496,8 @@ const world_stats_fields = {
     'fps',
     'delta_time',
   },
-  memory = {
+  {
+    'memory',
     'alloc_count',
     'realloc_count',
     'free_count',
@@ -760,7 +509,8 @@ const world_stats_fields = {
     'stack_free_count',
     'stack_outstanding_alloc_count',
   },
-  http = {
+  {
+    'http',
     'request_received_count',
     'request_invalid_count',
     'request_handled_ok_count',
@@ -773,274 +523,20 @@ const world_stats_fields = {
   },
 }
 
--- Try to ensure stuff doesn't silently break or at least don't introduce a memory bug with a Flecs update.
-assert(ffi.sizeof(ecs_metric_t().counter.value) == 480, 'The size of ecs_counter_t changed, please update the code!')
--- A single value of the counter is currently a double (size 8).
-const ECS_STAT_WINDOW = 480 / 8
-
-local function copy_fields(source, fields)
-  local result = {}
-  for i = 1, #fields do
-    local field = fields[i]
-    result[field] = source[field]
-  end
-  return result
-end
-
-local function copy_samples(source)
-  local result = {}
-  for i = 0, ECS_STAT_WINDOW - 1 do
-    result[i] = source[i]
-  end
-  return result
-end
-
-local function copy_gauge(source)
-  return {
-    avg = copy_samples(source.avg),
-    min = copy_samples(source.min),
-    max = copy_samples(source.max),
-  }
-end
-
-local function copy_stats(source)
-  local result = {}
-  for group, fields in pairs(world_stats_fields) do
-    local metrics = {}
-    for i = 1, #fields do
-      local field = fields[i]
-      local metric = source[group][field]
-      local gauge = copy_gauge(metric.gauge)
-      metrics[field] = {
-        gauge = gauge,
-        counter = {
-          rate = gauge,
-          value = copy_samples(metric.counter.value),
-        },
-      }
+const ecs_world_stats_t = ffi.metatype('ecs_world_stats_t', {
+  __tostring = function (self)
+    const buf = buffer.new()
+    for _, group in ipairs(stats_groups) do
+      const key = group[1]
+      const label = key == 'http' and 'HTTP' or field_label(key)
+      for i = 2, #group do
+        const field = group[i]
+        buf:put(label, ' ', field:gsub('_', ' '), ':', self[key][field].counter.value[self.t], '\n')
+      end
     end
-    result[group] = metrics
-  end
-  return result
-end
-
-const function make_stats_sample_type()
-  local declarations = {}
-  local groups = {}
-  for group, fields in pairs(world_stats_fields) do
-    local metrics = {}
-    for i = 1, #fields do
-      local field = fields[i]
-      local prefix = group .. '_' .. field
-      local names = {
-        field = field,
-        avg = prefix .. '_avg',
-        min = prefix .. '_min',
-        max = prefix .. '_max',
-        value = prefix .. '_value',
-      }
-      metrics[i] = names
-      declarations[#declarations + 1] =
-        'double ' .. names.avg .. ', ' .. names.min .. ', ' .. names.max .. ', ' .. names.value .. ';'
-    end
-    groups[group] = metrics
-  end
-  return ffi.typeof('struct { ' .. table.concat(declarations, ' ') .. ' }'), groups
-end
-
-const stats_sample_t, stats_sample_fields = make_stats_sample_type()
-
-const function copy_stat_sample(source, sample, t)
-  for group, metrics in pairs(stats_sample_fields) do
-    local source_group = source[group]
-    for i = 1, #metrics do
-      local names = metrics[i]
-      local metric = source_group[names.field]
-      local gauge = metric.gauge
-      sample[names.avg] = gauge.avg[t]
-      sample[names.min] = gauge.min[t]
-      sample[names.max] = gauge.max[t]
-      sample[names.value] = metric.counter.value[t]
-    end
-  end
-end
-
-const stats = setmetatable({}, { __mode = 'k' })
-
-const function get_stats_data(view)
-  local stats_data = stats[view]
-  if not stats_data then
-    error('Invalid stats object.', 3)
-  end
-  return stats_data
-end
-
-const function record_stats(view, stats_data)
-  local raw = stats_data.raw
-  ffi.C.ecs_world_stats_get(stats_data.world, raw)
-
-  local t = raw.t
-  local samples = stats_data.samples
-  local sample = samples[t]
-  if not sample then
-    sample = stats_sample_t()
-    samples[t] = sample
-  end
-  copy_stat_sample(raw, sample, t)
-
-  local count = math.min(stats_data.sample_count + 1, ECS_STAT_WINDOW)
-  stats_data.sample_count = count
-
-  -- Only publish samples from the private pool, regardless of edits to the history table.
-  local history = stats_data.history
-  for i = 1, count do
-    rawset(history, i, samples[(t - i + 1) % ECS_STAT_WINDOW])
-  end
-  rawset(view, 'history', history)
-end
-
-const world_stats_mt = {
-  __index = {
-    update = function (self)
-      record_stats(self, get_stats_data(self))
-    end,
-    snapshot = function (self)
-      return copy_stats(get_stats_data(self).raw)
-    end,
-  },
-  __tostring = function (view)
-    local self = get_stats_data(view).raw
-    local t = self.t
-
-    local buf = buffer.new()
-
-    buf:put 'Entities count:'
-    buf:put(self.entities.count.counter.value[t])
-    buf:put '\nEntities not alive count:'
-    buf:put(self.entities.not_alive_count.counter.value[t])
-    buf:put '\nComponents tag count:'
-    buf:put(self.components.tag_count.counter.value[t])
-    buf:put '\nComponents component count:'
-    buf:put(self.components.component_count.counter.value[t])
-    buf:put '\nComponents pair count:'
-    buf:put(self.components.pair_count.counter.value[t])
-    buf:put '\nComponents type count:'
-    buf:put(self.components.type_count.counter.value[t])
-    buf:put '\nComponents create count:'
-    buf:put(self.components.create_count.counter.value[t])
-    buf:put '\nComponents delete count:'
-    buf:put(self.components.delete_count.counter.value[t])
-    buf:put '\nTables count:'
-    buf:put(self.tables.count.counter.value[t])
-    buf:put '\nTables empty count:'
-    buf:put(self.tables.empty_count.counter.value[t])
-    buf:put '\nTables create count:'
-    buf:put(self.tables.create_count.counter.value[t])
-    buf:put '\nTables delete count:'
-    buf:put(self.tables.delete_count.counter.value[t])
-    buf:put '\nQueries query count:'
-    buf:put(self.queries.query_count.counter.value[t])
-    buf:put '\nQueries observer count:'
-    buf:put(self.queries.observer_count.counter.value[t])
-    buf:put '\nQueries system count:'
-    buf:put(self.queries.system_count.counter.value[t])
-    buf:put '\nCommands add count:'
-    buf:put(self.commands.add_count.counter.value[t])
-    buf:put '\nCommands remove count:'
-    buf:put(self.commands.remove_count.counter.value[t])
-    buf:put '\nCommands delete count:'
-    buf:put(self.commands.delete_count.counter.value[t])
-    buf:put '\nCommands clear count:'
-    buf:put(self.commands.clear_count.counter.value[t])
-    buf:put '\nCommands set count:'
-    buf:put(self.commands.set_count.counter.value[t])
-    buf:put '\nCommands ensure count:'
-    buf:put(self.commands.ensure_count.counter.value[t])
-    buf:put '\nCommands modified count:'
-    buf:put(self.commands.modified_count.counter.value[t])
-    buf:put '\nCommands other count:'
-    buf:put(self.commands.other_count.counter.value[t])
-    buf:put '\nCommands discard count:'
-    buf:put(self.commands.discard_count.counter.value[t])
-    buf:put '\nCommands batched entity count:'
-    buf:put(self.commands.batched_entity_count.counter.value[t])
-    buf:put '\nCommands batched count:'
-    buf:put(self.commands.batched_count.counter.value[t])
-    buf:put '\nFrame frame count:'
-    buf:put(self.frame.frame_count.counter.value[t])
-    buf:put '\nFrame merge count:'
-    buf:put(self.frame.merge_count.counter.value[t])
-    buf:put '\nFrame rematch count:'
-    buf:put(self.frame.rematch_count.counter.value[t])
-    buf:put '\nFrame pipeline build count:'
-    buf:put(self.frame.pipeline_build_count.counter.value[t])
-    buf:put '\nFrame systems ran:'
-    buf:put(self.frame.systems_ran.counter.value[t])
-    buf:put '\nFrame observers ran:'
-    buf:put(self.frame.observers_ran.counter.value[t])
-    buf:put '\nFrame event emit count:'
-    buf:put(self.frame.event_emit_count.counter.value[t])
-    buf:put '\nPerformance world time raw:'
-    buf:put(self.performance.world_time_raw.counter.value[t])
-    buf:put '\nPerformance world time:'
-    buf:put(self.performance.world_time.counter.value[t])
-    buf:put '\nPerformance frame time:'
-    buf:put(self.performance.frame_time.counter.value[t])
-    buf:put '\nPerformance system time:'
-    buf:put(self.performance.system_time.counter.value[t])
-    buf:put '\nPerformance emit time:'
-    buf:put(self.performance.emit_time.counter.value[t])
-    buf:put '\nPerformance merge time:'
-    buf:put(self.performance.merge_time.counter.value[t])
-    buf:put '\nPerformance rematch time:'
-    buf:put(self.performance.rematch_time.counter.value[t])
-    buf:put '\nPerformance fps:'
-    buf:put(self.performance.fps.counter.value[t])
-    buf:put '\nPerformance delta time:'
-    buf:put(self.performance.delta_time.counter.value[t])
-    buf:put '\nMemory alloc count:'
-    buf:put(self.memory.alloc_count.counter.value[t])
-    buf:put '\nMemory realloc count:'
-    buf:put(self.memory.realloc_count.counter.value[t])
-    buf:put '\nMemory free count:'
-    buf:put(self.memory.free_count.counter.value[t])
-    buf:put '\nMemory outstanding alloc count:'
-    buf:put(self.memory.outstanding_alloc_count.counter.value[t])
-    buf:put '\nMemory block alloc count:'
-    buf:put(self.memory.block_alloc_count.counter.value[t])
-    buf:put '\nMemory block free count:'
-    buf:put(self.memory.block_free_count.counter.value[t])
-    buf:put '\nMemory block outstanding alloc count:'
-    buf:put(self.memory.block_outstanding_alloc_count.counter.value[t])
-    buf:put '\nMemory stack alloc count:'
-    buf:put(self.memory.stack_alloc_count.counter.value[t])
-    buf:put '\nMemory stack free count:'
-    buf:put(self.memory.stack_free_count.counter.value[t])
-    buf:put '\nMemory stack outstanding alloc count:'
-    buf:put(self.memory.stack_outstanding_alloc_count.counter.value[t])
-    buf:put '\nHTTP request received count:'
-    buf:put(self.http.request_received_count.counter.value[t])
-    buf:put '\nHTTP request invalid count:'
-    buf:put(self.http.request_invalid_count.counter.value[t])
-    buf:put '\nHTTP request handled ok count:'
-    buf:put(self.http.request_handled_ok_count.counter.value[t])
-    buf:put '\nHTTP request handled error count:'
-    buf:put(self.http.request_handled_error_count.counter.value[t])
-    buf:put '\nHTTP request not handled count:'
-    buf:put(self.http.request_not_handled_count.counter.value[t])
-    buf:put '\nHTTP request preflight count:'
-    buf:put(self.http.request_preflight_count.counter.value[t])
-    buf:put '\nHTTP send ok count:'
-    buf:put(self.http.send_ok_count.counter.value[t])
-    buf:put '\nHTTP send error count:'
-    buf:put(self.http.send_error_count.counter.value[t])
-    buf:put '\nHTTP busy count:'
-    buf:put(self.http.busy_count.counter.value[t])
-
     return buf:get()
   end,
-  __metatable = false,
-}
+})
 
 const cache_options = {
   default = ffi.C.EcsQueryCacheDefault,
@@ -1049,7 +545,6 @@ const cache_options = {
   none = ffi.C.EcsQueryCacheNone,
 }
 
--- This function rejects unknown options. It is meant as a programming aid rather than a security check.
 const function check_options(options, fields)
   if options == nil then
     return
@@ -1078,44 +573,42 @@ local function check_pipeline(world, pipeline)
   end
 end
 
--- TODO: Is exposing a raw ecs_world_t* secure?? Arithmetic is not allowed since it's an incomplete type tho.
+const function new_enum_type(world, name, description, kind)
+  check_world_mutation(world)
+  if ffi.C.ecs_lookup(world, name) ~= 0 then
+    error('Component already exists.', 3)
+  end
+  const component = ffi.C.ecs_entity_init(world, ecs_entity_desc_t({ use_low_id = true }))
+  if component == 0 then
+    return
+  end
+  ffi.C.ecs_set_name(world, component, name)
+  if ffi.C.ecs_meta_from_desc(world, component, kind, description) ~= 0 then
+    ffi.C.ecs_delete(world, component)
+    error('Invalid descriptor.', 3)
+  end
+  init_scope(world, component)
+  return component
+end
+
+local next_struct_type = 0
+
 ffi.metatype('ecs_world_t', {
   __index = {
-    is_fini = function (self)
-      return ffi.C.ecs_is_fini(self)
-    end,
     info = function (self)
-      local info = ffi.C.ecs_get_world_info(self)
-      local result = copy_fields(info, world_info_fields)
-      result.cmd = copy_fields(info.cmd, world_command_fields)
-      if info.name_prefix ~= nil then
-        result.name_prefix = ffi.string(info.name_prefix)
-      end
-      return setmetatable(result, world_info_mt)
+      return ffi.C.ecs_get_world_info(self)
     end,
-    stats = function (self)
-      local result = setmetatable({}, world_stats_mt)
-      local stats_data = {
-        raw = ecs_world_stats_t(),
-        world = self,
-        samples = {},
-        history = {},
-        sample_count = 0,
-      }
-      stats[result] = stats_data
-      record_stats(result, stats_data)
-      return result
+    stats = function (self, stats)
+      stats = stats or ecs_world_stats_t()
+      ffi.C.ecs_world_stats_get(self, stats)
+      return stats
     end,
     dim = function (self, entity_count)
       check_world_mutation(self)
       ffi.C.ecs_dim(self, entity_count)
     end,
-    quit = function (self)
-      ffi.C.ecs_quit(self)
-    end,
-    should_quit = function (self)
-      return ffi.C.ecs_should_quit(self)
-    end,
+    quit = ffi.C.ecs_quit,
+    should_quit = ffi.C.ecs_should_quit,
     progress = function (self, delta_time)
       return run_systems(self, ffi.C.ecs_progress, delta_time or 0)
     end,
@@ -1125,9 +618,7 @@ ffi.metatype('ecs_world_t', {
       end
       return run_systems(self, ffi.C.ecs_run, system, delta_time or 0, nil)
     end,
-    get_pipeline = function (self)
-      return ffi.C.ecs_get_pipeline(self)
-    end,
+    get_pipeline = ffi.C.ecs_get_pipeline,
     set_pipeline = function (self, pipeline)
       check_world_mutation(self)
       check_pipeline(self, pipeline)
@@ -1148,9 +639,7 @@ ffi.metatype('ecs_world_t', {
       check_world_mutation(self)
       ffi.C.ecs_reset_clock(self)
     end,
-    get_interval = function (self, timer)
-      return ffi.C.ecs_get_interval(self, timer)
-    end,
+    get_interval = ffi.C.ecs_get_interval,
     set_interval = function (self, timer, interval)
       check_world_mutation(self)
       return ffi.C.ecs_set_interval(self, timer or 0, interval)
@@ -1178,85 +667,52 @@ ffi.metatype('ecs_world_t', {
 
       return { alive = alive, dead = dead }
     end,
-    get_flags = function (self)
-      return ffi.C.ecs_world_get_flags(self)
-    end,
-    measure_frame_time = function (self, enable)
-      ffi.C.ecs_measure_frame_time(self, enable)
-    end,
-    measure_system_time = function (self, enable)
-      ffi.C.ecs_measure_system_time(self, enable)
-    end,
-    set_target_fps = function (self, fps)
-      ffi.C.ecs_set_target_fps(self, fps)
-    end,
+    get_flags = ffi.C.ecs_world_get_flags,
+    measure_frame_time = ffi.C.ecs_measure_frame_time,
+    measure_system_time = ffi.C.ecs_measure_system_time,
+    set_target_fps = ffi.C.ecs_set_target_fps,
     set_default_query_flags = function (self, flags)
       ffi.C.ecs_set_default_query_flags(self, flags)
     end,
     new = function (self, arg1, arg2)
       check_world_mutation(self)
-      local entity
-      local name
-
-      if not arg1 and not arg2 then
-        --  entity | name(string)
-        entity = ffi.C.ecs_new(self)
-      elseif arg2 then
-        if is_entity(arg1) then
-          -- entity, name (string)
-          entity = arg1
-          if type(arg2) == 'string' then
-            name = arg2
-          else
-            error('Expected a name after the entity.', 2)
-          end
-        else
+      local entity, name
+      if arg2 then
+        if not is_entity(arg1) or type(arg2) ~= 'string' then
           error('Expected an entity ID followed by a name.', 2)
         end
-      elseif arg1 then
-        -- name (string)
-        if type(arg1) ~= 'string' then
+        entity, name = arg1, arg2
+      else
+        if arg1 and type(arg1) ~= 'string' then
           error('Expected a name.', 2)
         end
         name = arg1
       end
 
-      if entity and name and ffi.C.ecs_is_alive(self, entity) then
-        local existing = ffi.C.ecs_get_name(self, entity)
-        if existing ~= nil then
-          if ffi.string(existing) == name then
-            return entity
+      if not entity or entity == 0 then
+        if name then
+          const existing = ffi.C.ecs_lookup(self, name)
+          if existing ~= 0 then
+            return existing
           end
-
-          error('Entity redefined with a different name.', 2)
         end
-      end
-
-      if (not entity or entity == 0) and name then
-        entity = ffi.C.ecs_lookup(self, name)
-        if entity and entity ~= 0 then
+        entity = ffi.C.ecs_new(self)
+      elseif ffi.C.ecs_is_alive(self, entity) then
+        const existing = ffi.C.ecs_get_name(self, entity)
+        if existing ~= nil then
+          if ffi.string(existing) ~= name then
+            error('Entity redefined with a different name.', 2)
+          end
           return entity
         end
-      end
-
-      -- Create an entity, the following functions will take the same ID.
-      if (not entity or entity == 0) and name then
-        entity = ffi.C.ecs_new(self)
-      end
-
-      if (entity and entity ~= 0) and not ffi.C.ecs_is_alive(self, entity) then
+      else
         ffi.C.ecs_make_alive(self, entity)
       end
 
-      local scope = ffi.C.ecs_get_scope(self)
-      if scope ~= 0 then
-        ecs_add_pair(self, entity, ffi.C.EcsChildOf, scope)
-      end
-
+      init_scope(self, entity)
       if name then
         ffi.C.ecs_set_name(self, entity, name)
       end
-
       return entity ~= 0 and entity or nil
     end,
     delete = function (self, entity)
@@ -1301,7 +757,7 @@ ffi.metatype('ecs_world_t', {
       end
     end,
     path = function (self, entity)
-      local path = ecs_get_path(self, entity)
+      local path = ffi.C.ecs_get_path_w_sep(self, 0, entity, '.', nil)
       local ret = ffi.string(path)
       ffi.C.ecs_os_api.free_(path)
       return ret
@@ -1333,26 +789,15 @@ ffi.metatype('ecs_world_t', {
         return ffi.C.ecs_has_id(self, entity, arg1)
       end
     end,
-    owns = function (self, entity, id)
-      return ffi.C.ecs_owns_id(self, entity, id)
-    end,
-    is_alive = function (self, entity)
-      return ffi.C.ecs_is_alive(self, entity)
-    end,
-    is_valid = function (self, entity)
-      return ffi.C.ecs_is_valid(self, entity)
-    end,
-    alive = function (self, entity)
-      local ret = ffi.C.ecs_get_alive(self, entity)
-      return ret
-    end,
+    owns = ffi.C.ecs_owns_id,
+    is_alive = ffi.C.ecs_is_alive,
+    is_valid = ffi.C.ecs_is_valid,
+    alive = ffi.C.ecs_get_alive,
     make_alive = function (self, entity)
       check_world_mutation(self)
       ffi.C.ecs_make_alive(self, entity)
     end,
-    exists = function (self, entity)
-      return ffi.C.ecs_exists(self, entity)
-    end,
+    exists = ffi.C.ecs_exists,
     add = function (self, entity, arg1, arg2)
       check_world_mutation(self)
       if entity and arg1 and arg2 then
@@ -1391,9 +836,7 @@ ffi.metatype('ecs_world_t', {
         ffi.C.ecs_enable(self, entity, false)
       end
     end,
-    count = function (self, entity)
-      return ffi.C.ecs_count_id(self, entity)
-    end,
+    count = ffi.C.ecs_count_id,
     delete_children = function (self, parent)
       check_world_mutation(self)
       ffi.C.ecs_delete_with(self, ecs_pair(ffi.C.EcsChildOf, parent))
@@ -1403,17 +846,11 @@ ffi.metatype('ecs_world_t', {
       local ret = ffi.C.ecs_get_target(self, entity, ffi.C.EcsChildOf, 0)
       return ret
     end,
-    is_component_enabled = function (self, entity, component)
-      return ffi.C.ecs_is_enabled_id(self, entity, component)
-    end,
-    pair = function (predicate, object)
-      return ecs_pair(predicate, object)
-    end,
-    is_pair = function (id)
-      return ECS_IS_PAIR(id)
-    end,
+    is_component_enabled = ffi.C.ecs_is_enabled_id,
+    pair = ecs_pair,
+    is_pair = ECS_IS_PAIR,
     pair_target = function (self, pair)
-      return ecs_pair_target(self, pair)
+      return ffi.C.ecs_get_alive(self, ffi.cast(uint32_t, pair))
     end,
     add_is_a = function (self, entity, base)
       check_world_mutation(self)
@@ -1436,40 +873,10 @@ ffi.metatype('ecs_world_t', {
       ffi.C.ecs_add_id(self, entity, ffi.C.ECS_AUTO_OVERRIDE | component)
     end,
     new_enum = function (self, name, description)
-      check_world_mutation(self)
-      if ffi.C.ecs_lookup(self, name) ~= 0 then
-        error('Component already exists.', 2)
-      end
-
-      local component = ffi.C.ecs_entity_init(self, ecs_entity_desc_t({ use_low_id = true }))
-      if component == 0 then
-        return
-      end
-      ffi.C.ecs_set_name(self, component, name)
-      if ffi.C.ecs_meta_from_desc(self, component, ffi.C.EcsEnumType, description) ~= 0 then
-        error('Invalid descriptor.', 2)
-      end
-
-      init_scope(self, component)
-      return component
+      return new_enum_type(self, name, description, ffi.C.EcsEnumType)
     end,
     new_bitmask = function (self, name, description)
-      check_world_mutation(self)
-      if ffi.C.ecs_lookup(self, name) ~= 0 then
-        error('Component already exists.', 2)
-      end
-
-      local component = ffi.C.ecs_entity_init(self, ecs_entity_desc_t({ use_low_id = true }))
-      if component == 0 then
-        return
-      end
-      ffi.C.ecs_set_name(self, component, name)
-      if ffi.C.ecs_meta_from_desc(self, component, ffi.C.EcsBitmaskType, description) ~= 0 then
-        error('Invalid descriptor.', 2)
-      end
-
-      init_scope(self, component)
-      return component
+      return new_enum_type(self, name, description, ffi.C.EcsBitmaskType)
     end,
     new_array = function (self, name, element, count)
       if count < 0 or count > 0x7fffffff then
@@ -1490,84 +897,83 @@ ffi.metatype('ecs_world_t', {
       init_scope(self, component)
       return component
     end,
-    new_struct = function (self, name, description)
+    new_struct = function (self, name, description, options)
       check_world_mutation(self)
-      check_c_identifier(name)
-
       if ffi.C.ecs_lookup(self, name) ~= 0 then
         error('Component already exists.', 2)
       end
 
-      local fields, struct = parse_struct(description)
-      local ctype = {
+      local c_name = options?.c_name or name
+      if not c_name:match '^[_%a][_%w]*$' then
+        error('Expected a C identifier for the struct type.', 2)
+      end
+      if pcall(ffi.typeof, c_name) then
+        if options?.c_name then
+          error('C type already exists: ' .. c_name, 2)
+        end
+        repeat
+          next_struct_type = next_struct_type + 1
+          c_name = 'flecs_luajit_struct_' .. next_struct_type
+        until not pcall(ffi.typeof, c_name)
+      end
+      ffi.cdef('typedef struct ' .. c_name .. ' ' .. description .. ' ' .. c_name .. ';')
+      const struct = ffi.typeof(c_name)
+      const ctype = {
         struct = struct,
         ptr = ffi.typeof('$*', struct),
         size = ffi.sizeof(struct),
-        alignment = ffi.alignof(struct),
       }
-      local descriptor = ecs_struct_desc_t()
-      for i = 1, #fields do
-        local field = fields[i]
-        descriptor.members[i - 1].name = field.name
-        descriptor.members[i - 1].type = field.scalar.id
-      end
 
-      local component = ffi.C.ecs_entity_init(self, ecs_entity_desc_t({ use_low_id = true }))
+      const component = ffi.C.ecs_entity_init(self, ecs_entity_desc_t({ use_low_id = true }))
       if component == 0 then
         return
       end
       ffi.C.ecs_set_name(self, component, name)
-      descriptor.entity = component
-      local success, error_message = pcall(function()
-        if ffi.C.ecs_struct_init(self, descriptor) == 0 then
-          error('Invalid descriptor.')
-        end
-        check_component_layout(self, component, ctype)
-        local data = ffi.C.ecs_get_id(self, component, ffi.C.FLECS_IDEcsStructID_)
-        if data == nil then
-          error('Missing native struct layout.')
-        end
-        local members = ffi.cast('const EcsStruct*', data).members
-        if members.count ~= #fields then
-          error('Component field count does not match its Lua type.')
-        end
-        local native_fields = ffi.cast('const ecs_member_t*', members.array)
-        for i = 1, #fields do
-          local field = fields[i]
-          local native = native_fields[i - 1]
-          if native.type ~= field.scalar.id or native.count ~= 0 or
-            native.offset ~= ffi.offsetof(struct, field.name) then
-            error('Component field layout does not match its Lua type.')
-          end
-        end
-      end)
-      if not success then
-        ffi.C.ecs_delete(self, component)
-        error(error_message, 2)
+      if c_name ~= name then
+        ffi.C.ecs_set_symbol(self, component, c_name)
       end
-      local component_ctypes = worlds[self].component_ctypes
-      -- In LuaJIT, uint64_t is boxed in a cdata object. And every time you make a new uint64_t by any means,
-      -- you get a different cdata object, which counts as a different table index!
-      -- Therefore, the quick, easy and correct (tho maybe not performant) workaround is
-      -- to convert the component ID to string and use that instead.
-      -- https://luajit.org/ext_ffi_semantics.html#cdata_key
-      component_ctypes[tostring(component)] = ctype
 
-      ffi.metatype(struct, {
-        __tostring = function (this)
-          check_component_layout(self, component, ctype)
-          local ptr = ffi.C.ecs_ptr_to_expr(self, component, this)
-          if ptr == nil then
-            error('Component serialization failed.', 2)
-          end
-          local result = ffi.string(ptr)
-          ffi.C.ecs_os_api.free_(ptr)
-          return result
+      const reflection = options?.reflection
+      if reflection == false then
+        local desc = ecs_component_desc_t({
+          entity = component, type = { size = ctype.size, alignment = ffi.alignof(struct) },
+        })
+        if ffi.C.ecs_component_init(self, desc) == 0 then
+          ffi.C.ecs_delete(self, component)
+          error('Failed to register component.', 2)
         end
-      })
+      else
+        if ffi.C.ecs_meta_from_desc(self, component, ffi.C.EcsStructType, reflection or description) ~= 0 then
+          ffi.C.ecs_delete(self, component)
+          error('Invalid Flecs struct descriptor.', 2)
+        end
+        const native = ffi.C.ecs_get_type_info(self, component)
+        if native == nil or native.size ~= ctype.size or native.alignment ~= ffi.alignof(struct) then
+          ffi.C.ecs_delete(self, component)
+          error('Flecs component layout differs from its C type.', 2)
+        end
 
+        -- LuaJIT keeps metatypes for the lifetime of the Lua state.
+        const owner = setmetatable({ self }, { __mode = 'v' })
+        ffi.metatype(struct, {
+          __tostring = function (value)
+            const world = owner[1]
+            if world and world:is_alive(component) then
+              const ptr = ffi.C.ecs_ptr_to_expr(world, component, value)
+              if ptr ~= nil then
+                const result = ffi.string(ptr)
+                ffi.C.ecs_os_api.free_(ptr)
+                return result
+              end
+            end
+            return c_name
+          end,
+        })
+      end
+
+      worlds[self].component_ctypes[tonumber(component)] = ctype
       init_scope(self, component)
-      return component
+      return component, struct
     end,
     new_alias = function (self, name, alias)
       check_world_mutation(self)
@@ -1603,10 +1009,7 @@ ffi.metatype('ecs_world_t', {
       local entity
       if not id then
         entity = ffi.C.ecs_new(self)
-        local scope = ffi.C.ecs_get_scope(self)
-        if scope ~= 0 then
-          ecs_add_pair(self, entity, ffi.C.EcsChildOf, scope)
-        end
+        init_scope(self, entity)
         ffi.C.ecs_add_id(self, entity, ffi.C.EcsPrefab)
       else
         entity = ffi.C.ecs_entity_init(self, ecs_entity_desc_t({
@@ -1618,41 +1021,28 @@ ffi.metatype('ecs_world_t', {
 
       return entity ~= 0 and entity or nil
     end,
-    -- For safety, this function always returns a new struct initialized with the component's value.
-    -- Client code should have no access to pointers, references, or arrays.
-    -- And, since we're returning a copy here, there's no need for a get_mut function.
     get = function (self, entity, component)
-      local ctype = worlds[self].component_ctypes[tostring(component)]
-      if not ctype or not ffi.C.ecs_is_alive(self, entity) then
+      if not ffi.C.ecs_is_alive(self, entity) then
         return nil
       end
-
-      check_component_layout(self, component, ctype)
-      local data = ffi.C.ecs_get_id(self, entity, component)
-      if data == nil then
+      const ctype = component_type(self, worlds[self].component_ctypes, component)
+      if not ctype and ffi.C.ecs_get_typeid(self, component) == 0 then
         return nil
       end
-      return ctype.struct(ffi.cast(ctype.ptr, data)[0])
+      const ptr = ffi.C.ecs_get_id(self, entity, component)
+      if ptr == nil then
+        return nil
+      end
+      return ctype and ffi.cast(ctype.ptr, ptr)[0] or ptr
     end,
-    -- TODO: Get ref.
     set = function (self, entity, component, value)
-      if not value then
-        error('Value must not be nil', 2)
-      end
-      local ctype = worlds[self].component_ctypes[tostring(component)]
-      if not ctype then
-        error('Component ' .. self:name(component, true) .. " does not exist or it's missing serialization data.", 2)
-      end
-
+      check_world_mutation(self)
+      const ctype = component_type(self, worlds[self].component_ctypes, component)
       if type(value) == 'table' then
         value = ctype.struct(value)
-      elseif type(value) ~= 'cdata' or ffi.typeof(value) ~= ctype.struct then
-        error('Expected a table initializer or a value of the exact component type.', 2)
       end
-      -- Check after constructing the initializer, before reading its bytes.
-      check_world_mutation(self)
-      check_component_layout(self, component, ctype)
-      ffi.C.ecs_set_id(self, entity, component, ctype.size, value)
+      const size = ctype and ctype.size or ffi.C.ecs_get_type_info(self, component).size
+      ffi.C.ecs_set_id(self, entity, component, size, value)
     end,
     singleton_add = function (self, component)
       self:add(component, component)
@@ -1664,14 +1054,10 @@ ffi.metatype('ecs_world_t', {
       return self:get(component, component)
     end,
     singleton_set = function (self, component, value)
-      if not value then
-        error('Value must not be nil', 2)
-      end
       self:set(component, component, value)
     end,
     query = function (self, query, options)
       check_options(options, world_query_options)
-      const result = query_handle()
       const query_description = ecs_query_desc_t_vla(1)
       query_description[0].expr = query
       query_description[0].cache_kind = cache_options[options?.cached] or ffi.C.EcsQueryCacheDefault
@@ -1682,13 +1068,17 @@ ffi.metatype('ecs_world_t', {
         error('Failed to create query.', 2)
       end
 
-      queries[string.format('%p', result)] = {
+      const world = worlds[self]
+      const data = {
         world = self,
-        query = query,
+        owner = world,
+        query = ffi.cast('const ecs_query_t*', query),
         entity = query.entity,
-        out_fields = query_out_fields(query),
       }
-      return ffi.gc(result, finish_query), query.entity ~= 0 and query.entity or nil
+      -- False is live, true is awaiting cleanup after iteration.
+      world.queries[data] = false
+      queries[query] = data
+      return ffi.gc(query, function () finish_query(data) end), data.entity ~= 0 and data.entity or nil
     end,
     system = function (self, expr, options)
       check_options(options, world_query_options)
@@ -1721,40 +1111,31 @@ ffi.metatype('ecs_world_t', {
   __tostring = function (self)
     return string.format('Flecs world 0x%x', ffi.cast(uint64_t, self))
   end,
-  __metatable = nil,
 })
 
-local function register_world(world)
-  worlds[world] = {
-    component_ctypes = {},
-    iterators = {},
-    systems = {},
-  }
-  return world
-end
-
-local function finish_world(world)
-  -- Live queries pin the world during GC. At lua_close it can finalize first.
-  const world_data = worlds[world]
-  if world_data then
-    for it in pairs(world_data.iterators) do
-      finish_iterator(world_data, it, false)
-    end
-    for key, data in pairs(queries) do
-      if rawequal(data.world, world) then
-        queries[key] = nil
-        release_query(data)
-      end
-    end
+const function finish_world(world, data)
+  for iterator in pairs(data.iterators) do
+    finish_iterator(data, iterator, false)
   end
-  worlds[world] = nil
+  for query in pairs(data.queries) do
+    release_query(query)
+  end
   ffi.C.ecs_fini(world)
 end
 
 local ret = {}
 
 function ret.init()
-  return ffi.gc(register_world(ffi.C.ecs_init()), finish_world)
+  const world = ffi.C.ecs_init()
+  const data = {
+    component_ctypes = {},
+    iterators = {},
+    queries = {},
+  }
+  ffi.C.ecs_set_alias(world, ffi.C.FLECS_IDecs_i32_tID_, 'int')
+  worlds[world] = data
+  systems[world] = {}
+  return ffi.gc(world, function (world) finish_world(world, data) end)
 end
 
 return ret
