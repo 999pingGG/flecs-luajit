@@ -276,7 +276,12 @@ end
 do
   local query_world = ecs.init()
   query_world:new_tag('Moving')
-  local query = query_world:query('Moving', { cached = 'all' })
+  local query, query_entity = query_world:query('Moving', { cached = 'all' })
+  assert(query_entity and query_world:is_alive(query_entity))
+  do
+    local anonymous, anonymous_entity = query_world:query('Moving', { cached = 'none' })
+    assert(anonymous and anonymous_entity == nil)
+  end
   local refs = setmetatable({ world = query_world, query = query }, { __mode = 'v' })
   query_world = nil
   collectgarbage()
@@ -427,10 +432,189 @@ do
   assert(not success and message == 'Unknown option "nonexistent"')
 end
 
+do
+  local w = ecs.init()
+  local ffi = require 'ffi'
+  local value = w:new_struct('SystemValue', '{ int value; }')
+  local extra = w:new_tag('SystemExtra')
+  local parent = w:new()
+  local calls = 0
+  local update = w:system('[inout] SystemValue', { cached = 'all' }):each(function (entity, component)
+    assert(w:is_alive(entity))
+    component.value = component.value + 1
+    calls = calls + 1
+  end, { include_entities = true })
+  assert(w:is_alive(update))
+  for _ = 1, 100 do
+    assert(w:progress(0.1))
+  end
+  assert(calls == 0)
+  local first, second = w:new(), w:new()
+  w:set(first, value, { value = 10 })
+  w:set(second, value, { value = 20 })
+  w:add(second, extra)
+  assert(w:progress(0.1) and calls == 2)
+  assert(w:run(update, 0.1) == 0 and calls == 4)
+  w:run_pipeline(w:get_pipeline(), 0.1)
+  assert(calls == 6 and w:get(first, value).value == 13 and w:get(second, value).value == 23)
+  w:set_pipeline(w:get_pipeline())
+  w:set_time_scale(0.5)
+  assert(w:info().time_scale == 0.5)
+  w:reset_clock()
+
+  local throwing_calls, yielding_calls = 0, 0
+  local throwing = w:system('SystemValue'):each(function (component)
+    throwing_calls = throwing_calls + 1
+    component.value = 999
+    error('system error\nmore detail', 0)
+  end)
+  local yielding = w:system('SystemValue'):each(function ()
+    yielding_calls = yielding_calls + 1
+    coroutine.yield()
+  end)
+  local surviving_calls = 0
+  local survivor = w:system('SystemValue'):each(function ()
+    surviving_calls = surviving_calls + 1
+  end)
+  local ok, err = pcall(w.run, w, throwing, 0.1)
+  assert(not ok and err == 'system error more detail' and throwing_calls == 1)
+  assert(w:get(first, value).value == 13 and w:get(second, value).value == 23)
+  ok, err = pcall(w.progress, w, 0.1)
+  assert(not ok and err:find('system error more detail', 1, true))
+  assert(err:find('attempt to yield across C-call boundary', 1, true))
+  local _, lines = err:gsub('\n', '\n')
+  assert(lines == 1 and throwing_calls == 2 and yielding_calls == 1 and surviving_calls == 2)
+  local thread = coroutine.create(function ()
+    return pcall(w.run, w, yielding, 0.1)
+  end)
+  local resumed, executed, yield_error = coroutine.resume(thread)
+  assert(resumed and not executed and coroutine.status(thread) == 'dead')
+  assert(yield_error:find('attempt to yield across C-call boundary', 1, true))
+  w:delete({ throwing, yielding })
+  assert(not pcall(w.run, w, throwing))
+  assert(w:progress(0.1) and surviving_calls == 4)
+
+  local formatted = false
+  local object_error = w:system('SystemValue'):each(function ()
+    error(setmetatable({}, { __tostring = function () formatted = true end }))
+  end)
+  ok, err = pcall(w.run, w, object_error, 0.1)
+  assert(not ok and err == 'Non-string system callback error.' and not formatted)
+  w:delete(object_error)
+
+  local refs = setmetatable({}, { __mode = 'v' })
+  local function register(label)
+    local callback = function () return label end
+    refs[label] = callback
+    return w:system('SystemValue'):each(callback)
+  end
+  local cleared, child, native = register('cleared'), register('child'), register('native')
+  w:add_child_of(child, parent)
+  collectgarbage()
+  assert(refs.cleared and refs.child and refs.native)
+  w:clear(cleared)
+  w:delete_children(parent)
+  ffi.C.ecs_delete(w, native)
+  local replacement_calls = 0
+  local replacement = w:system('SystemValue'):each(function ()
+    replacement_calls = replacement_calls + 1
+  end)
+  assert(replacement ~= native and ffi.cast('uint32_t', replacement) == ffi.cast('uint32_t', native))
+  w:progress(0.1)
+  assert(replacement_calls == 2)
+  w:delete(replacement)
+  collectgarbage()
+  assert(not refs.cleared and not refs.child and not refs.native)
+
+  local cached_query, cached_entity = w:query('SystemValue', { cached = 'all' })
+  assert(cached_query and w:is_alive(cached_entity))
+  local collector = w:system('SystemValue'):each(function ()
+    cached_query = nil
+    collectgarbage()
+    assert(w:is_alive(cached_entity))
+  end)
+  w:run(collector, 0.1)
+  assert(not w:is_alive(cached_entity))
+  w:delete(collector)
+
+  assert(w:set_interval(update, 0.5) == update and w:get_interval(update) == 0.5)
+  local filter = w:set_rate(nil, 2)
+  assert(w:is_alive(filter))
+  w:set_tick_source(survivor, filter)
+  w:quit()
+  assert(not w:progress(0.1))
+  w:delete({ update, survivor })
+end
+
+do
+  local w = ecs.init()
+  local driver = w:new_tag('NestedDriver')
+  local extra = w:new_tag('NestedExtra')
+  local value = w:new_struct('NestedValue', '{ int value; }')
+  w:add(w:new(), driver)
+  local first, second = w:new(), w:new()
+  w:set(first, value, { value = 5 })
+  w:set(second, value, { value = 10 })
+  w:add(second, extra)
+
+  local query = w:query('[inout] NestedValue', { cached = 'all' })
+  local system = w:system('NestedDriver'):each(function ()
+    query:each(function (component)
+      component.value = component.value + 1
+      assert(not pcall(w.add, w, first, extra))
+    end)
+    local child = coroutine.create(function ()
+      query:each(function () error('The child must never enter the query.') end)
+    end)
+    local ok, err = coroutine.resume(child)
+    assert(not ok and err:find('Nested queries must run synchronously', 1, true))
+    assert(coroutine.status(child) == 'dead')
+  end)
+  assert(w:progress(0.1))
+  assert(w:run(system, 0.1) == 0)
+  assert(w:get(first, value).value == 7 and w:get(second, value).value == 12)
+  w:delete(system)
+
+  local yielding = w:system('NestedDriver'):each(function ()
+    query:each(function (component)
+      component.value = 100
+      coroutine.yield()
+    end)
+  end)
+  local ok, err = pcall(w.run, w, yielding, 0.1)
+  assert(not ok and err:find('attempt to yield across C-call boundary', 1, true))
+  assert(w:get(first, value).value == 7 and w:get(second, value).value == 12)
+  w:add(first, extra)
+  local rows = 0
+  query:each(function () rows = rows + 1 end)
+  assert(rows == 2)
+  w:delete(yielding)
+end
+
+do
+  local refs = setmetatable({}, { __mode = 'v' })
+  local function register()
+    local w = ecs.init()
+    local count = 0
+    local tag = w:new_tag('SystemLifetime')
+    w:add(w:new(), tag)
+    local function callback()
+      count = count + 1
+    end
+    w:system('SystemLifetime'):each(callback)
+    refs.world, refs.callback = w, callback
+    assert(w:progress(0.1) and count == 1)
+  end
+  register()
+  collectgarbage()
+  collectgarbage()
+  assert(not refs.world and not refs.callback)
+end
+
 -- lol running a nameless, empty script is valid for Flecs
-world:run()
-assert(not pcall(|| -> world:run(nil, 'something')))
-world:run(nil, [[
+world:script_run()
+assert(not pcall(|| -> world:script_run(nil, 'something')))
+world:script_run(nil, [[
 struct MaxSpeed(value: f32)
 
 struct Position(x: f32, y: f32)
@@ -456,22 +640,22 @@ assert(my_spaceship > 0)
 -- TODO: We need to get serialization data for components created out of this library.
 --assert(world:get(my_spaceship, 'SpaceShip').x == 10)
 
-assert(pcall(|| -> world:run('nameful_test', [[
+assert(pcall(|| -> world:script_run('nameful_test', [[
 someentt {
   UnknownComponent: { value: 42 }
   Position: { x: 1, y: 2, unknown_member: 3 }
 }
 ]], { ir = true, skip_unknown = true })))
 
-local success, message = pcall(|| -> world:run('🚀🗿🚨🚨🚨🚨🚨🚨🚨🚨', [[
+local success, message = pcall(|| -> world:script_run('🚀🗿🚨🚨🚨🚨🚨🚨🚨🚨', [[
 someentt {}
 someotherentt {}
 error!!! {{
 ]], { ir = true, skip_unknown = true }))
 assert(not success and message:sub(1, 43) == '🚀🗿🚨🚨🚨🚨🚨🚨🚨🚨:3:')
 
-world:run(nil, nil, {})
-success, message = pcall(|| -> world:run(nil, nil, { a = 1 }))
+world:script_run(nil, nil, {})
+success, message = pcall(|| -> world:script_run(nil, nil, { a = 1 }))
 assert(not success and message == 'Unknown option "a"')
 
 print 'Functional tests passed successfully!'

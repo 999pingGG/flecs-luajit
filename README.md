@@ -51,12 +51,22 @@ rejected. Type aliases in the world do not change the interpretation of these de
 Raw byte strings, pointers, arrays, and values of other component types are rejected. `world:info()` returns an
 independent Lua table snapshot.
 
-With `query:each()`, `[in]` is read-only, `[inout]` allows edits, and `[out]` requires initializing every member.
-By default, owned fields are writable and shared fields are read-only. Edits take effect when the callback returns
-successfully. The callback gets one argument per data field, with `nil` for missing or unsupported values.
+`world:query(expr, { cached = 'auto' })` returns a query handle and its entity ID, or `nil` as the second result
+for an anonymous query. Run it with `query:each(callback)`. Query callbacks can yield. Queries and systems accept
+`'default'`, `'auto'`, `'all'`, and `'none'` for `cached`.
 
-Callbacks can yield. Wait until traversal ends before changing entity structure or calling `world:set()` on the same
-world. Copy any component values you want to keep across rows.
+`world:system(expr, { cached = 'auto' }):each(callback)` registers an `OnUpdate` system and returns its entity ID.
+Use `world:progress(dt)` to run a frame, `world:run(system, dt)` to run one system, or
+`world:run_pipeline(pipeline, dt)` to run a pipeline. System callbacks can iterate existing queries on the same
+world, and both callbacks must finish without yielding. An error stops that system's remaining rows, and the
+execution call throws one line per failed system after the other systems run.
+Use `world:delete(system)` to remove a system early or release a callback that captures its own world.
+
+Both forms of `:each(callback, { include_entities = true })` pass the entity ID before the component arguments.
+Missing or unsupported values are `nil`. `[in]` is read-only, `[inout]` allows edits, and `[out]` requires initializing
+every member. Owned fields are writable by default. Shared fields are read-only by default. Edits take effect when
+the row callback succeeds. Copy component values you want to keep and wait until traversal ends before changing
+entity structure or calling `world:set()` on that world.
 
 `world:stats()` records the first measurement. Call `stats:update()` to record another. `stats.history` holds up
 to 60 measurements, newest first. For example, `stats.history[1].performance_fps_avg` gives the latest FPS average.
@@ -66,7 +76,7 @@ Measurement fields follow the names `group_metric_avg`, `group_metric_min`, `gro
 Save individual values if you need them after later updates. `stats:snapshot()` returns an independent snapshot
 with zero-based sample indices.
 
-`world:run(name, code, options)` runs FlecsScript. All arguments are optional! Though running an empty script is not
+`world:script_run(name, code, options)` runs FlecsScript. All arguments are optional! Though running an empty script is not
 very useful. `options` is an optional table containing the booleans `ir` and `skip_unknown`. Refer to the Flecs'
 documentation for `ecs_script_eval_desc_t`.
 

@@ -2,6 +2,7 @@
 const ffi = require 'ffi'
 const buffer = require 'string.buffer'
 const table = table
+const isyieldable = coroutine.isyieldable
 
 const ecs_world_stats_t = ffi.typeof 'ecs_world_stats_t'
 const ecs_metric_t = ffi.typeof 'ecs_metric_t'
@@ -12,6 +13,7 @@ const ecs_entity_desc_t = ffi.typeof 'ecs_entity_desc_t'
 const ecs_array_desc_t = ffi.typeof 'ecs_array_desc_t'
 const ecs_struct_desc_t = ffi.typeof 'ecs_struct_desc_t'
 const ecs_query_desc_t_vla = ffi.typeof 'ecs_query_desc_t[?]'
+const ecs_system_desc_t_vla = ffi.typeof 'ecs_system_desc_t[?]'
 const ecs_iter_t_vla = ffi.typeof 'ecs_iter_t[?]'
 const ecs_script_eval_result_t_vla = ffi.typeof 'ecs_script_eval_result_t[?]'
 const ecs_script_eval_desc_t_vla = ffi.typeof 'ecs_script_eval_desc_t[?]'
@@ -199,7 +201,11 @@ const worlds = setmetatable({}, { __mode = 'k' })
 const queries = {}
 
 const function check_world_mutation(world)
-  if next(worlds[world].iterators) then
+  const data = worlds[world]
+  if data.running_systems then
+    error('Cannot change the world while systems are running.', 3)
+  end
+  if next(data.iterators) then
     error('Cannot change the world while a query is iterating.', 3)
   end
 end
@@ -218,15 +224,24 @@ local function release_query(data)
   end
 end
 
+local function release_pending_queries(world)
+  const pending = world.pending_queries
+  if pending and not world.running_systems and not next(world.iterators) then
+    world.pending_queries = nil
+    for i = 1, #pending do
+      release_query(pending[i])
+    end
+  end
+end
+
 local function finish_query(handle)
   local key = string.format('%p', handle)
   local data = queries[key]
   if data then
     queries[key] = nil
     const world = worlds[data.world]
-    if next(world.iterators) then
-      -- The Lua handle is gone. Wait for the last iterator before native cleanup,
-      -- since freeing a cached query can delete its backing entity.
+    if world.running_systems or next(world.iterators) then
+      -- Freeing a cached query can delete its backing entity.
       world.pending_queries = world.pending_queries or {}
       table.insert(world.pending_queries, data)
     else
@@ -243,14 +258,7 @@ const function finish_iterator(world, it, completed)
     ffi.C.ecs_iter_fini(it)
   end
   world.iterators[it] = nil
-
-  const pending = world.pending_queries
-  if pending and not next(world.iterators) then
-    world.pending_queries = nil
-    for i = 1, #pending do
-      release_query(pending[i])
-    end
-  end
+  release_pending_queries(world)
 end
 
 -- Returns a borrowed pointer to the field's storage for this row, valid only
@@ -263,16 +271,13 @@ const function row_pointer(it, field, row)
   return field.stride == 0 and column or column + row
 end
 
-const function iterate_query(it, data, component_ctypes, callback, options)
-  const query = data.query[0]
-  const fields = {}
-  const args = {}
-  const reads = {}
-  const writes = {}
+const function iterate_rows(it, out_fields, component_ctypes, callback, options, buffers, batch_ready)
+  buffers = buffers or { fields = {}, args = {}, reads = {}, writes = {} }
   const include_entities = options?.include_entities
-
   const iter = it[0]
-  while ffi.C.ecs_query_next(it) do
+  const query = iter.query[0]
+  const fields, args, reads, writes = buffers.fields, buffers.args, buffers.reads, buffers.writes
+  while batch_ready or ffi.C.ecs_query_next(it) do
     -- Set up the field accesses for this batch.
     local arg_count, read_count, write_count = 0, 0, 0
     for index = 0, iter.field_count - 1 do
@@ -333,7 +338,7 @@ const function iterate_query(it, data, component_ctypes, callback, options)
       field.arg = arg_count
       args[arg_count] = value
       -- Explicit [out] fields supply a buffer without reading the stored value.
-      if (data.out_fields & mask) == 0 then
+      if (out_fields & mask) == 0 then
         read_count = read_count + 1
         reads[read_count] = field
       end
@@ -372,7 +377,21 @@ const function iterate_query(it, data, component_ctypes, callback, options)
         end
       end
     end
+    if batch_ready then
+      return buffers
+    end
   end
+end
+
+local function query_out_fields(query)
+  local mask = 0ull
+  for i = 0, query.term_count - 1 do
+    const term = query.terms[i]
+    if term.inout == ffi.C.EcsOut and term.field_index >= 0 then
+      mask = mask | (1ull << term.field_index)
+    end
+  end
+  return mask & ~query.read_fields
 end
 
 const iterator_guard_t = ffi.typeof 'struct {}'
@@ -386,14 +405,19 @@ const query_handle = ffi.metatype('struct {}', {
       end
 
       const world = worlds[data.world]
+      const system_iterator = world.system_iterator
+      if world.running_systems and (not system_iterator or isyieldable()) then
+        error('Nested queries must run synchronously inside a system callback.', 2)
+      end
       const it = ecs_iter_t_vla(1)
       -- The guard can be collected when a suspended coroutine is abandoned.
       const guard = ffi.gc(iterator_guard_t(), function ()
         finish_iterator(world, it, false)
       end)
-      it[0] = ffi.C.ecs_query_iter(data.world, data.query)
+      const query_world = system_iterator and system_iterator.stage or data.world
+      it[0] = ffi.C.ecs_query_iter(query_world, data.query)
       world.iterators[it] = self
-      const ok, err = pcall(iterate_query, it, data, world.component_ctypes, callback, options)
+      const ok, err = pcall(iterate_rows, it, data.out_fields, world.component_ctypes, callback, options)
       -- An iterator that ran to completion is finished automatically.
       ffi.gc(guard, nil)
       finish_iterator(world, it, ok)
@@ -404,6 +428,115 @@ const query_handle = ffi.metatype('struct {}', {
   },
   __metatable = false,
 })
+
+-- Only Lua calls through run_systems can dispatch Lua systems. Each native
+-- invocation owns its buffers, failures and pending error messages.
+local active_system_run
+
+local function dispatch_system(it)
+  const run = active_system_run
+  if not run or it.world ~= run.world then
+    return
+  end
+  const world = run.data
+  const system = world.systems[tostring(it.system)]
+  if not system then
+    return
+  end
+  const buffers = run.buffers[system]
+  if buffers == false then
+    return
+  end
+  const previous_iterator = world.system_iterator
+  world.system_iterator = it
+  const ok, result = pcall(iterate_rows, it, system.out_fields, world.component_ctypes,
+    system.callback, system.options, buffers, true)
+  world.system_iterator = previous_iterator
+  if not ok then
+    run.buffers[system] = false -- Skip the system's remaining batches this call.
+    local errors = run.errors
+    errors[#errors + 1] = result or false
+  elseif not buffers then
+    run.buffers[system] = result
+  end
+end
+
+const system_callback = ffi.cast('ecs_iter_action_t', dispatch_system)
+
+local function prune_systems(world)
+  const systems = worlds[world].systems
+  for key, system in pairs(systems) do
+    const native = ffi.C.ecs_is_alive(world, system.entity) and ffi.C.ecs_system_get(world, system.entity)
+    if not native or native == nil or native.action ~= system_callback then
+      systems[key] = nil
+    end
+  end
+end
+
+local function call_systems_native(fn, ...)
+  return fn(...)
+end
+-- An FFI call can get hot before any Lua system matches.
+require('jit').off(call_systems_native)
+
+local function run_systems(world, fn, ...)
+  check_world_mutation(world)
+  const data = worlds[world]
+  const run = { world = world, data = data, buffers = {}, errors = {} }
+  const previous = active_system_run
+  active_system_run = run
+  data.running_systems = true
+  const ok, result = pcall(call_systems_native, fn, world, ...)
+  data.running_systems = false
+  active_system_run = previous
+  release_pending_queries(data)
+  prune_systems(world)
+  if not ok then
+    error(result, 0)
+  end
+  const errors = run.errors
+  if #errors > 0 then
+    for i = 1, #errors do
+      const message = errors[i]
+      errors[i] = type(message) == 'string' and message:gsub('[\r\n]+', ' ') or 'Non-string system callback error.'
+    end
+    error(table.concat(errors, '\n'), 0)
+  end
+  return result
+end
+
+const include_system_entities = { include_entities = true }
+const system_builder = {}
+system_builder.__index = system_builder
+
+function system_builder:each(callback, options)
+  if callback == nil then
+    error('Expected a system callback.', 2)
+  end
+  const world = self.world
+  const include_entities = options?.include_entities
+  check_world_mutation(world)
+
+  const desc = ecs_system_desc_t_vla(1)
+  desc[0].query.expr = self.expr
+  desc[0].query.cache_kind = self.cache_kind
+  desc[0].phase = ffi.C.EcsOnUpdate
+  desc[0].callback = system_callback
+
+  const entity = ffi.C.ecs_system_init(world, desc)
+  if entity == 0 then
+    error('Failed to create system.', 2)
+  end
+  const native = ffi.C.ecs_system_get(world, entity)
+  -- Boxed uint64 IDs need string keys for lookup by value.
+  worlds[world].systems[tostring(entity)] = {
+    entity = entity,
+    callback = callback,
+    options = include_entities and include_system_entities or nil,
+    out_fields = query_out_fields(native.query),
+  }
+  return entity
+end
 
 local function check_component_layout(world, component, ctype)
   local info = ffi.C.ecs_get_type_info(world, component)
@@ -935,7 +1068,15 @@ const function check_options(options, fields)
 end
 
 const world_query_options = {'cached'}
-const world_run_options = {'skip_unknown', 'ir'}
+const world_script_run_options = {'skip_unknown', 'ir'}
+
+local function check_pipeline(world, pipeline)
+  if not is_entity(pipeline) or not ffi.C.ecs_is_alive(world, pipeline)
+    or not ffi.C.ecs_has_id(world, pipeline, ffi.C.FLECS_IDEcsPipelineID_)
+  then
+    error('Expected a live pipeline entity.', 3)
+  end
+end
 
 -- TODO: Is exposing a raw ecs_world_t* secure?? Arithmetic is not allowed since it's an incomplete type tho.
 ffi.metatype('ecs_world_t', {
@@ -974,6 +1115,53 @@ ffi.metatype('ecs_world_t', {
     end,
     should_quit = function (self)
       return ffi.C.ecs_should_quit(self)
+    end,
+    progress = function (self, delta_time)
+      return run_systems(self, ffi.C.ecs_progress, delta_time or 0)
+    end,
+    run = function (self, system, delta_time)
+      if not is_entity(system) or not ffi.C.ecs_is_alive(self, system) or ffi.C.ecs_system_get(self, system) == nil then
+        error('Expected a live system entity.', 2)
+      end
+      return run_systems(self, ffi.C.ecs_run, system, delta_time or 0, nil)
+    end,
+    get_pipeline = function (self)
+      return ffi.C.ecs_get_pipeline(self)
+    end,
+    set_pipeline = function (self, pipeline)
+      check_world_mutation(self)
+      check_pipeline(self, pipeline)
+      ffi.C.ecs_set_pipeline(self, pipeline)
+    end,
+    run_pipeline = function (self, pipeline, delta_time)
+      if pipeline == nil or pipeline == 0 then
+        pipeline = ffi.C.ecs_get_pipeline(self)
+      end
+      check_pipeline(self, pipeline)
+      return run_systems(self, ffi.C.ecs_run_pipeline, pipeline, delta_time or 0)
+    end,
+    set_time_scale = function (self, scale)
+      check_world_mutation(self)
+      ffi.C.ecs_set_time_scale(self, scale)
+    end,
+    reset_clock = function (self)
+      check_world_mutation(self)
+      ffi.C.ecs_reset_clock(self)
+    end,
+    get_interval = function (self, timer)
+      return ffi.C.ecs_get_interval(self, timer)
+    end,
+    set_interval = function (self, timer, interval)
+      check_world_mutation(self)
+      return ffi.C.ecs_set_interval(self, timer or 0, interval)
+    end,
+    set_rate = function (self, filter, rate, source)
+      check_world_mutation(self)
+      return ffi.C.ecs_set_rate(self, filter or 0, rate, source or 0)
+    end,
+    set_tick_source = function (self, system, source)
+      check_world_mutation(self)
+      ffi.C.ecs_set_tick_source(self, system, source)
     end,
     get_entities = function (self)
       local entities = ffi.C.ecs_get_entities(self)
@@ -1083,6 +1271,7 @@ ffi.metatype('ecs_world_t', {
           ffi.C.ecs_delete(self, id)
         end
       end
+      prune_systems(self)
     end,
     new_tag = function (self, name)
       local entity = ffi.C.ecs_lookup(self, name)
@@ -1179,10 +1368,12 @@ ffi.metatype('ecs_world_t', {
       else
         ffi.C.ecs_remove_id(self, entity, arg1)
       end
+      prune_systems(self)
     end,
     clear = function (self, entity)
       check_world_mutation(self)
       ffi.C.ecs_clear(self, entity)
+      prune_systems(self)
     end,
     enable = function (self, entity, component)
       check_world_mutation(self)
@@ -1206,6 +1397,7 @@ ffi.metatype('ecs_world_t', {
     delete_children = function (self, parent)
       check_world_mutation(self)
       ffi.C.ecs_delete_with(self, ecs_pair(ffi.C.EcsChildOf, parent))
+      prune_systems(self)
     end,
     parent = function (self, entity)
       local ret = ffi.C.ecs_get_target(self, entity, ffi.C.EcsChildOf, 0)
@@ -1490,24 +1682,24 @@ ffi.metatype('ecs_world_t', {
         error('Failed to create query.', 2)
       end
 
-      const native_query = query[0]
-      local out_fields = 0ull
-      for i = 0, native_query.term_count - 1 do
-        const term = native_query.terms[i]
-        if term.inout == ffi.C.EcsOut and term.field_index >= 0 then
-          out_fields = out_fields | (1ull << term.field_index)
-        end
-      end
       queries[string.format('%p', result)] = {
         world = self,
         query = query,
         entity = query.entity,
-        out_fields = out_fields & ~native_query.read_fields,
+        out_fields = query_out_fields(query),
       }
-      return ffi.gc(result, finish_query)
+      return ffi.gc(result, finish_query), query.entity ~= 0 and query.entity or nil
     end,
-    run = function (self, name, code, options)
-      check_options(options, world_run_options)
+    system = function (self, expr, options)
+      check_options(options, world_query_options)
+      return setmetatable({
+        world = self,
+        expr = expr,
+        cache_kind = cache_options[options?.cached] or ffi.C.EcsQueryCacheDefault,
+      }, system_builder)
+    end,
+    script_run = function (self, name, code, options)
+      check_options(options, world_script_run_options)
       local description
       if options then
         description = ecs_script_eval_desc_t_vla(1)
@@ -1516,7 +1708,10 @@ ffi.metatype('ecs_world_t', {
       end
       const result = ecs_script_eval_result_t_vla(1)
 
-      if ffi.C.ecs_script_run_w_desc(self, name, code, description, result) ~= 0 then
+      check_world_mutation(self)
+      const status = ffi.C.ecs_script_run_w_desc(self, name, code, description, result)
+      prune_systems(self)
+      if status ~= 0 then
         const error_string = ffi.string(result[0].error)
         ffi.C.ecs_os_api.free_(result[0].error)
         error(tostring(name or '<Name me!>') .. ':' ..  error_string, 2)
@@ -1533,6 +1728,7 @@ local function register_world(world)
   worlds[world] = {
     component_ctypes = {},
     iterators = {},
+    systems = {},
   }
   return world
 end
